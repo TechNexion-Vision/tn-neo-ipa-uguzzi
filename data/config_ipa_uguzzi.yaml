@@ -99,4 +99,12 @@ sensors:
         dtp-file: database_ox05b1s_dual_2592-1944_10bpp.bin
         tuning-id: [ 2011, 2012 ]
         tuning-mode: 0
+  - model: tevr
+    socket-port: 50020
+    profiles:
+      - resolution: [3840, 2160]
+        bit-depth: 10
+        dtp-file: database_tevr.bin
+        tuning-id: 2010
+        tuning-mode: 0
 ...

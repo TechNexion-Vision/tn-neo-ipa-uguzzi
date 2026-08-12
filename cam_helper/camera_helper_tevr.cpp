@@ -1,0 +1,201 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * camera_helper_tevr.c
+ * Helper class that performs sensor-specific parameter computations
+ * for tevr module
+ */
+
+ #include <cmath>
+
+ //#include <linux/tevr.h>
+ #include <linux/v4l2-controls.h>
+
+ #include <libcamera/base/log.h>
+
+ #include "camera_helper.h"
+//  #include "md_parser_ox.h"
+
+//  #define Q8_1 (0x100U)
+//  #define Q10_1 (0x400U)
+//  #define Q16_1 (0x10000U)
+//
+using namespace std::literals::chrono_literals;
+
+ namespace libcamera {
+
+ LOG_DECLARE_CATEGORY(NxpCameraHelper)
+
+ namespace nxp {
+
+ class CameraHelperTEVR : public CameraHelper
+ {
+ public:
+	 CameraHelperTEVR();
+
+	 uint32_t gainCode(double gain) const override;
+	 double gain(uint32_t gainCode) const override;
+
+	 void controlListSetAGC(
+				ControlList *ctrls, Duration exposure, double gain) const override;
+
+	 int sensorControlsToMetaData(
+		const ControlList *sensorCtrls, ControlList *mdCtrls) const override;
+
+	 virtual void controlInfoMapGetExposureRange(
+		 const ControlInfoMap *ctrls, std::vector<Duration> *minExposure,
+		 std::vector<Duration> *maxExposure, std::vector<Duration> *defExposure) const;
+
+	 virtual void controlInfoMapGetAnalogGainRange(
+		 const ControlInfoMap *ctrls, std::vector<double> *minGain,
+		 std::vector<double> *maxGain, std::vector<double> *defGain) const;
+
+
+ private:
+	//  std::unique_ptr<MdParser> parser_;
+ };
+
+ CameraHelperTEVR::CameraHelperTEVR()
+ {
+	 /* Adapt the default delayedControls for the tevr custom controls */
+	//  attributes_.delayedControlParams = {
+	// 	 { V4L2_CID_ANALOGUE_GAIN, { 3, false } },
+	// 	 { V4L2_CID_DIGITAL_GAIN, { 3, false } },
+	// 	 { V4L2_CID_EXPOSURE, { 3, false } },
+	// 	 { V4L2_CID_OX03C10_ANALOGUE_GAIN, { 3, false } },
+	// 	 { V4L2_CID_OX03C10_DIGITAL_GAIN, { 3, false } },
+	// 	 { V4L2_CID_OX03C10_EXPOSURE, { 3, false } },
+	// 	 { V4L2_CID_OX03C10_WB_GAIN, { 2, false } },
+	//  };
+	attributes_.rgbIr = true;
+
+	 /*
+	  * Setup embedded data params
+	  * \todo setup actual min/max values
+	  */
+
+
+	//  parser_ = std::make_unique<MdParserOmniOx>(registerList);
+
+	 /* Note: gainType / gainConstants_ are unused */
+ }
+
+ uint32_t CameraHelperTEVR::gainCode(double gain) const
+ {
+	 /* V4L2_CID_ANALOGUE_GAIN code is Q16.16 */
+	 return static_cast<uint32_t>(gain);
+ }
+
+ double CameraHelperTEVR::gain(uint32_t gainCode) const
+ {
+	 /* V4L2_CID_ANALOGUE_GAIN code is Q16.16 */
+	 return (gainCode * 1.0);
+ }
+
+void CameraHelperTEVR::controlListSetAGC(
+	ControlList *ctrls, Duration exposure, double gain) const
+{
+	LOG(NxpCameraHelper, Debug)
+		<< "set Gain value: " << static_cast<int32_t>(gain) << ", gainCode: " << gainCode(gain);
+	ctrls->set(V4L2_CID_ANALOGUE_GAIN, static_cast<int32_t>(gain));
+
+	/* TEVR driver expects exposure in 100 ns units. */
+	int32_t lines =
+		static_cast<int32_t>(exposure / 100.0ns);
+
+	LOG(NxpCameraHelper, Debug)
+		<< "set Exposure value: " << exposure << ", line: " << lines;
+	ctrls->set(V4L2_CID_EXPOSURE, lines);
+}
+
+int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
+						    ControlList *mdCtrls) const
+{
+	int ret = 0;
+
+	/* Analog gain, consider single capture */
+	const ControlValue &aGainCtrl = sensorCtrls->get(V4L2_CID_ANALOGUE_GAIN);
+	std::array<float, 1> aGainsArray = { 1.0f };
+	if (!aGainCtrl.isNone()) {
+		uint32_t aGainCode = aGainCtrl.get<int32_t>();
+		aGainsArray[0] = gain(aGainCode);
+	} else {
+		LOG(NxpCameraHelper, Warning) << "Invalid analogue gain control";
+		ret = -1;
+	}
+	mdCtrls->set(md::AnalogueGain, Span<float>(aGainsArray));
+
+	/* Unitary gain for digital gain */
+	std::array<float, 1> dGainsArray = { 1.0f };
+	mdCtrls->set(md::DigitalGain, Span<float>(dGainsArray));
+
+	/* Exposure, consider single capture */
+	const ControlValue &exposureCtrl = sensorCtrls->get(V4L2_CID_EXPOSURE);
+	std::array<float, 1> exposuresArray = { 0.0f };
+	if (!exposureCtrl.isNone()) {
+		int32_t exposureLines = exposureCtrl.get<int32_t>();
+		exposuresArray[0] = static_cast<float>(exposureLines) / 1000000;
+	} else {
+		LOG(NxpCameraHelper, Warning) << "Invalid exposure control";
+		ret = -1;
+	}
+	mdCtrls->set(md::Exposure, Span<float>(exposuresArray));
+
+	/* Unitary gains for white balance */
+	std::array<float, 4> wbGains = { 1.0f, 1.0f, 1.0f, 1.0f };
+	mdCtrls->set(md::WhiteBalanceGain, Span<float>(wbGains));
+
+	/* Arbitrary temperature value */
+	mdCtrls->set(md::Temperature, 25.0);
+
+	return ret;
+}
+
+ void CameraHelperTEVR::controlInfoMapGetExposureRange(
+	 const ControlInfoMap *ctrls, std::vector<Duration> *minExposure,
+	 std::vector<Duration> *maxExposure, std::vector<Duration> *defExposure) const
+ {
+	(void)ctrls;
+
+	//  /* \todo Append short and very short exposure values */
+	//  double line = kRowTimeNs * 1.0e-9;
+	minExposure->clear();
+	minExposure->push_back(32824 * 100.0ns);
+
+	maxExposure->clear();
+	maxExposure->push_back(986739 * 100.0ns);
+
+	defExposure->clear();
+	defExposure->push_back(32824 * 100.0ns);
+ }
+
+ void CameraHelperTEVR::controlInfoMapGetAnalogGainRange(
+	 const ControlInfoMap *ctrls, std::vector<double> *minGain,
+	 std::vector<double> *maxGain, std::vector<double> *defGain) const
+ {
+	// return;
+	 (void)ctrls;
+
+	//  /* Fixup HCG gain with conversion ratio */
+	//  const uint32_t sensorConversionRatioQ16 = calcConvRatio(kConvGainQ16);
+	//  double convGain = static_cast<double>(sensorConversionRatioQ16) / Q16_1;
+
+	//  /* \todo Append short and very short analog gain values */
+	 minGain->clear();
+	 minGain->push_back(0);
+	//  minGain->push_back(kMinAnalogGain * convGain);
+
+	 maxGain->clear();
+	 maxGain->push_back(127);
+	//  maxGain->push_back(kMaxAnalogGain * convGain);
+
+	 defGain->clear();
+	 defGain->push_back(0);
+	//  defGain->push_back(kDefAnalogGain * convGain);
+ }
+
+
+ REGISTER_CAMERA_HELPER("tevr", CameraHelperTEVR)
+
+ } /* namespace nxp */
+
+ } /* namespace libcamera */
