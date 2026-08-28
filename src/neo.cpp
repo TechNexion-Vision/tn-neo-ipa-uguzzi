@@ -601,6 +601,21 @@ int IPANxpNeo::setUguzziStreamConfig(
 		return -EINVAL;
 	}
 
+	/* Disable AWB processing for Ir context. */
+	auto ctxtIr = uguzziChannelMap_.find(IPACameraContext::Ir);
+	if (ctxtIr != uguzziChannelMap_.end()) {
+		cfg.channel_id = ctxtIr->second;
+		cfg.config_id = CMD_AWB_PROCESSING_MODE;
+		/* 0 NORMAL / 1 LOCK / 2 DISABLE CD->awb_processing_mode */
+		cfg.config_val = 2;
+		cfgError = uguzzi_config(&cfg);
+		if (cfgError) {
+			LOG(NxpNeoUguzziIPA, Error)
+				<< "Failed to configure AWB processing mode!";
+			return -EINVAL;
+		}
+	}
+
 	mConfigChanged = true;
 
 	return 0;
