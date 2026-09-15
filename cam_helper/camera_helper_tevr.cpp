@@ -86,7 +86,7 @@ using namespace std::literals::chrono_literals;
 	// 	 { V4L2_CID_OX03C10_EXPOSURE, { 3, false } },
 	// 	 { V4L2_CID_OX03C10_WB_GAIN, { 2, false } },
 	//  };
-	attributes_.rgbIr = true;
+	attributes_.rgbIr = false;
 
 	 /*
 	  * Setup embedded data params
