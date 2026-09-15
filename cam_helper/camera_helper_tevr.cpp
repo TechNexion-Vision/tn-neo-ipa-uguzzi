@@ -121,13 +121,13 @@ void CameraHelperTEVR::controlListSetAGC(
 		<< "set Gain value: " << gain << ", gainCode: " << gainCode(gain);
 	ctrls->set(V4L2_CID_ANALOGUE_GAIN, static_cast<int32_t>(gainCode(gain)));
 
-	/* TEVR driver expects exposure in 100 ns units. */
-	int32_t lines =
-		static_cast<int32_t>(exposure / 100.0ns);
+	/* TEVR MCU exposes the host exposure control in microseconds. */
+	int32_t exposureUs =
+		static_cast<int32_t>(exposure / 1.0us);
 
 	LOG(NxpCameraHelper, Debug)
-		<< "set Exposure value: " << exposure << ", line: " << lines;
-	ctrls->set(V4L2_CID_EXPOSURE, lines);
+		<< "set Exposure value: " << exposure << ", microseconds: " << exposureUs;
+	ctrls->set(V4L2_CID_EXPOSURE, exposureUs);
 }
 
 int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
@@ -177,18 +177,35 @@ int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
 	 const ControlInfoMap *ctrls, std::vector<Duration> *minExposure,
 	 std::vector<Duration> *maxExposure, std::vector<Duration> *defExposure) const
  {
-	(void)ctrls;
+	int32_t minExposureUs = 0;
+	int32_t maxExposureUs = 0;
+	int32_t defExposureUs = 0;
+	const auto it = ctrls->find(V4L2_CID_EXPOSURE);
 
-	//  /* \todo Append short and very short exposure values */
-	//  double line = kRowTimeNs * 1.0e-9;
+	if (it != ctrls->end()) {
+		minExposureUs = it->second.min().get<int32_t>();
+		maxExposureUs = it->second.max().get<int32_t>();
+		defExposureUs = it->second.def().get<int32_t>();
+		if (minExposureUs < 0 || maxExposureUs < minExposureUs ||
+		    defExposureUs < minExposureUs || defExposureUs > maxExposureUs) {
+			LOG(NxpCameraHelper, Error)
+				<< "Invalid V4L2 exposure range: min=" << minExposureUs
+				<< " max=" << maxExposureUs << " default=" << defExposureUs;
+			minExposureUs = maxExposureUs = defExposureUs = 0;
+		}
+	} else {
+		LOG(NxpCameraHelper, Error)
+			<< "V4L2_CID_EXPOSURE not supported";
+	}
+
 	minExposure->clear();
-	minExposure->push_back(32824 * 100.0ns);
+	minExposure->push_back(minExposureUs * 1.0us);
 
 	maxExposure->clear();
-	maxExposure->push_back(986739 * 100.0ns);
+	maxExposure->push_back(maxExposureUs * 1.0us);
 
 	defExposure->clear();
-	defExposure->push_back(32824 * 100.0ns);
+	defExposure->push_back(defExposureUs * 1.0us);
  }
 
  void CameraHelperTEVR::queryMaxGainCode(const ControlInfoMap *ctrls) const
