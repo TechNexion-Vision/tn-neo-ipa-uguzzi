@@ -223,6 +223,21 @@ void CameraHelper::sensorControlList(
 }
 
 /**
+ * \brief Configure the camera helper with sensor control ranges
+ *
+ * This function passes the sensor control info map, so implementations can
+ * query driver-reported control ranges (e.g. min/max/step) once at configure
+ * time, ahead of any per-frame usage.
+ *
+ * \param[in] ctrls The sensor control info map
+ */
+void CameraHelper::setControlInfoMap(const ControlInfoMap *ctrls)
+{
+	/* Nothing to do */
+	(void)ctrls;
+}
+
+/**
  * \brief Update sensor control list with AGC configuration
  * \param[inout] ctrls The control list to be updated
  * \param[in] exposures Span of AGC exposures duration in seconds

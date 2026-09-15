@@ -83,6 +83,7 @@ public:
 	virtual ~CameraHelper() = default;
 	virtual void setCameraMode(const CameraMode &mode);
 	virtual void sensorControlList(const ControlList *sensorCtrls);
+	virtual void setControlInfoMap(const ControlInfoMap *ctrls);
 
 	virtual void controlListSetAGC(
 		ControlList *ctrls,

@@ -1507,6 +1507,7 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 			<< "No sensor stream mode supported: fallback to standard mode.";
 	}
 	camHelper_->setCameraMode(cameraMode);
+	camHelper_->setControlInfoMap(&ipaConfig.sensorControls);
 
 	sensorControls_ = ipaConfig.sensorControls;
 	lensControls_ = ipaConfig.lensControls;
