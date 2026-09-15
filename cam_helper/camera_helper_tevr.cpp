@@ -5,6 +5,7 @@
  * for tevr module
  */
 
+ #include <algorithm>
  #include <cmath>
 
  //#include <linux/tevr.h>
@@ -32,7 +33,7 @@ using namespace std::literals::chrono_literals;
  public:
 	 CameraHelperTEVR();
 
-	 uint32_t gainCode(double gain) const override;
+	 uint32_t gainCode(double realGain) const override;
 	 double gain(uint32_t gainCode) const override;
 
 	 void controlListSetAGC(
@@ -49,9 +50,28 @@ using namespace std::literals::chrono_literals;
 		 const ControlInfoMap *ctrls, std::vector<double> *minGain,
 		 std::vector<double> *maxGain, std::vector<double> *defGain) const;
 
+	 void setControlInfoMap(const ControlInfoMap *ctrls) override;
 
  private:
 	//  std::unique_ptr<MdParser> parser_;
+
+	/* Query the driver-reported max gain code once; subsequent calls are no-ops. */
+	void queryMaxGainCode(const ControlInfoMap *ctrls) const;
+
+	mutable bool gainRangeQueried_ = false;
+
+	/*
+	 * AR0830 GLOBAL_GAIN_CODE step. Not derivable from any V4L2/CCS control
+	 * exposed by the tevr driver (no gain-model coefficient control is
+	 * implemented), so this is fixed from AND90140-D Table 3.
+	 */
+	static constexpr double kGainStepDb = 0.375;
+
+	/* Default/fallback max gain code, used if V4L2_CID_ANALOGUE_GAIN range can't be queried. */
+	static constexpr uint32_t kMaxGainCode = 127;  /* AR0830 gain table defined range: 0..127 */
+
+	/* Actual max gain code in use, updated from the sensor's control info when available. */
+	mutable uint32_t maxGainCode_ = kMaxGainCode;
  };
 
  CameraHelperTEVR::CameraHelperTEVR()
@@ -79,24 +99,27 @@ using namespace std::literals::chrono_literals;
 	 /* Note: gainType / gainConstants_ are unused */
  }
 
- uint32_t CameraHelperTEVR::gainCode(double gain) const
+ uint32_t CameraHelperTEVR::gainCode(double realGain) const
  {
-	 /* V4L2_CID_ANALOGUE_GAIN code is Q16.16 */
-	 return static_cast<uint32_t>(gain);
+	 /* AR0830 GLOBAL_GAIN_CODE: 0.375 dB/code (AND90140-D Table 3) */
+	 realGain = std::clamp(realGain, gain(0), gain(maxGainCode_));
+	 uint32_t code = static_cast<uint32_t>(std::lround(20.0 * std::log10(realGain) / kGainStepDb));
+	 return std::min(code, maxGainCode_);
  }
 
  double CameraHelperTEVR::gain(uint32_t gainCode) const
  {
-	 /* V4L2_CID_ANALOGUE_GAIN code is Q16.16 */
-	 return (gainCode * 1.0);
+	 /* AR0830 GLOBAL_GAIN_CODE: 0.375 dB/code (AND90140-D Table 3) */
+	 gainCode = std::min(gainCode, maxGainCode_);
+	 return std::pow(10.0, gainCode * kGainStepDb / 20.0);
  }
 
 void CameraHelperTEVR::controlListSetAGC(
 	ControlList *ctrls, Duration exposure, double gain) const
 {
 	LOG(NxpCameraHelper, Debug)
-		<< "set Gain value: " << static_cast<int32_t>(gain) << ", gainCode: " << gainCode(gain);
-	ctrls->set(V4L2_CID_ANALOGUE_GAIN, static_cast<int32_t>(gain));
+		<< "set Gain value: " << gain << ", gainCode: " << gainCode(gain);
+	ctrls->set(V4L2_CID_ANALOGUE_GAIN, static_cast<int32_t>(gainCode(gain)));
 
 	/* TEVR driver expects exposure in 100 ns units. */
 	int32_t lines =
@@ -168,12 +191,40 @@ int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
 	defExposure->push_back(32824 * 100.0ns);
  }
 
+ void CameraHelperTEVR::queryMaxGainCode(const ControlInfoMap *ctrls) const
+ {
+	if (gainRangeQueried_)
+		return;
+	gainRangeQueried_ = true;
+
+	/*
+	 * Prefer the max gain code reported by the driver over the compile-time
+	 * default, following the same pattern as CameraHelper's base
+	 * implementation (see camera_helper.cpp).
+	 */
+	const auto it = ctrls->find(V4L2_CID_ANALOGUE_GAIN);
+	if (it != ctrls->end()) {
+		maxGainCode_ = it->second.max().get<int32_t>();
+		LOG(NxpCameraHelper, Info)
+			<< "V4L2_CID_ANALOGUE_GAIN queried from sensor, max gain code: "
+			<< maxGainCode_;
+	} else {
+		LOG(NxpCameraHelper, Error)
+			<< "V4L2_CID_ANALOGUE_GAIN not supported, using default max gain code "
+			<< kMaxGainCode;
+	}
+ }
+
+ void CameraHelperTEVR::setControlInfoMap(const ControlInfoMap *ctrls)
+ {
+	 queryMaxGainCode(ctrls);
+ }
+
  void CameraHelperTEVR::controlInfoMapGetAnalogGainRange(
 	 const ControlInfoMap *ctrls, std::vector<double> *minGain,
 	 std::vector<double> *maxGain, std::vector<double> *defGain) const
  {
-	// return;
-	 (void)ctrls;
+	queryMaxGainCode(ctrls);
 
 	//  /* Fixup HCG gain with conversion ratio */
 	//  const uint32_t sensorConversionRatioQ16 = calcConvRatio(kConvGainQ16);
@@ -181,15 +232,15 @@ int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
 
 	//  /* \todo Append short and very short analog gain values */
 	 minGain->clear();
-	 minGain->push_back(0);
+	 minGain->push_back(gain(0));
 	//  minGain->push_back(kMinAnalogGain * convGain);
 
 	 maxGain->clear();
-	 maxGain->push_back(127);
+	 maxGain->push_back(gain(maxGainCode_));
 	//  maxGain->push_back(kMaxAnalogGain * convGain);
 
 	 defGain->clear();
-	 defGain->push_back(0);
+	 defGain->push_back(gain(0));
 	//  defGain->push_back(kDefAnalogGain * convGain);
  }
 
