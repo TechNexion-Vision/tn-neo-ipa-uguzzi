@@ -104,6 +104,7 @@ sensors:
     profiles:
       - resolution: [3840, 2160]
         bit-depth: 10
+        mode: standard
         dtp-file: database_tevr.bin
         tuning-id: 2010
         tuning-mode: 0
