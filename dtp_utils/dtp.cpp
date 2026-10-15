@@ -13,6 +13,12 @@
 
 #include <dtp.h>
 
+#include <tevr_dtpz/tevr_dtpz.h>
+
+#include <cerrno>
+#include <new>
+#include <utility>
+
 #include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
 #include <libcamera/base/utils.h>
@@ -25,12 +31,28 @@ LOG_DEFINE_CATEGORY(NxpNeoUguzziDTP)
 namespace ipa::nxpneo {
 
 DTP::DTP()
-	: dataBuff_{}, data_{ nullptr }, size_{ 0 }
+	: dataBuff_{}
 {
 }
 
-int DTP::load(const std::string &filename)
+/* Clear old data first; publish only after the complete load succeeds. */
+int DTP::load(const std::string &filename, Format format)
 {
+	dataBuff_.clear();
+	if (format == Format::Compressed) {
+		int ret = tevr::dtp::loadNvmem(filename, dataBuff_);
+		if (ret) {
+			LOG(NxpNeoUguzziDTP, Error)
+				<< "Failed to load TEVR DTPZ " << filename
+				<< " (error " << ret << ")";
+			return ret;
+		}
+		LOG(NxpNeoUguzziDTP, Info)
+			<< "DTPZ CRC and decompression OK: " << filename
+			<< " (" << dataBuff_.size() << " decoded bytes)";
+		return 0;
+	}
+
 	File dtpBinary(filename);
 
 	if (!dtpBinary.exists()) {
@@ -49,15 +71,19 @@ int DTP::load(const std::string &filename)
 		return -ENODATA;
 	}
 
-	dataBuff_.resize(fileSize);
+	std::vector<uint8_t> dataBuffTemp;
+	try {
+		dataBuffTemp.resize(fileSize);
+	} catch (const std::bad_alloc &) {
+		return -ENOMEM;
+	}
 
-	if (dtpBinary.read(dataBuff_) != fileSize) {
+	if (dtpBinary.read(dataBuffTemp) != fileSize) {
 		LOG(NxpNeoUguzziDTP, Error) << "Failed to read DTP file " << filename;
 		return -EIO;
 	}
 
-	data_ = dataBuff_.data();
-	size_ = fileSize;
+	dataBuff_ = std::move(dataBuffTemp);
 
 	LOG(NxpNeoUguzziDTP, Debug) << "DTP file successfully loaded " << filename;
 

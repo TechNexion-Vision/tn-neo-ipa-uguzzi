@@ -35,7 +35,7 @@
 #                     mode values belong to [standard, hdr, rgbIr, rgbIrDual]
 #                     default is [standard]
 #     dtp-file      = DTP file name to use for {sensor, resolution, bit depth,
-#                     mode}
+#                     mode} or TEVR NVMEM path for compressed DTP
 #                     default: none
 #     tuning-id     = list of tuning IDs to use for
 #                     {sensor, resolution, bit depth, mode}
@@ -105,7 +105,7 @@ sensors:
       - resolution: [3840, 2160]
         bit-depth: 10
         mode: standard
-        dtp-file: database_tevr.bin
+        dtp-file: /sys/bus/nvmem/devices/tevr-dtp-1-0048/nvmem
         tuning-id: 2010
         tuning-mode: 0
 ...

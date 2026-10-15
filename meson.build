@@ -18,6 +18,7 @@ integration_tests_enabled = get_option('test')
 ipa_data_dir = get_option('datadir') / 'libcamera' /  'ipa'
 
 cc = meson.get_compiler('c')
+cpp = meson.get_compiler('cpp')
 libcamera_dep = dependency('libcamera')
 libcamera_base = dependency('libcamera-base')
 libatomic = cc.find_library('atomic', required : false)
@@ -86,12 +87,22 @@ cpp_arguments += common_arguments
 add_project_arguments(c_arguments, language : 'c')
 add_project_arguments(cpp_arguments, language : 'cpp')
 
+# Use and install the prebuilt DTPZ library from libs/.
+libtevr_dtpz = cpp.find_library('tevr_dtpz',
+                               dirs : [meson.current_source_dir() / 'libs'],
+                               static : false,
+                               required : true)
+
+install_data(meson.current_source_dir() / 'libs/libtevr_dtpz.so',
+             install_dir : get_option('libdir'))
+
 neo_ipa_uguzzi_files = []
 
 neo_ipa_uguzzi_deps = [
     libcamera_base,
     libcamera_dep,
     libuguzzi,
+    libtevr_dtpz,
 ]
 
 if live_control_enabled
