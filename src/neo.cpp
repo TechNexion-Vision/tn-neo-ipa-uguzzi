@@ -5,6 +5,7 @@
  * NXP NEO Image Processing Algorithms
  */
 
+#include <algorithm>
 #include <sstream>
 #include <stddef.h>
 #include <stdint.h>
@@ -63,6 +64,23 @@ LOG_DEFINE_CATEGORY(NxpNeoControlList)
 using namespace libcamera::nxp;
 
 namespace ipa::nxpneo {
+
+/* Only TEVR NVMEM nodes may supply compressed DTP data. */
+static bool isTevrNvmemPath(const std::string &path)
+{
+	constexpr char prefix[] = "/sys/bus/nvmem/devices/tevr-dtp-";
+	constexpr char suffix[] = "-0048/nvmem";
+	constexpr size_t prefixSize = sizeof(prefix) - 1;
+	constexpr size_t suffixSize = sizeof(suffix) - 1;
+	if (path.size() <= prefixSize + suffixSize ||
+	    path.compare(0, prefixSize, prefix) ||
+	    path.compare(path.size() - suffixSize, suffixSize, suffix))
+		return false;
+
+	return std::all_of(path.begin() + prefixSize,
+			   path.end() - suffixSize,
+			   [](char c) { return c >= '0' && c <= '9'; });
+}
 
 #define STAT_HIST_BINS (64U)
 #define HIST_CHANNELS_CNT_MAX (4U)
@@ -1437,10 +1455,17 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 		return -EINVAL;
 	}
 
-	/* Load the DTP binary */
-	std::string dtpBin = dataDir_ + "/" + tuningInfo_->dtpFile;
-	if (dtp_.load(dtpBin) != 0) {
-		LOG(NxpNeoUguzziIPA, Error) << "Failed to load DTP " << dtpBin;
+	/* Relative files are raw; only TEVR NVMEM paths contain DTPZ. */
+	const std::string &source = tuningInfo_->dtpFile;
+	if (source.empty() || (source.front() == '/' && !isTevrNvmemPath(source))) {
+		LOG(NxpNeoUguzziIPA, Error) << "Unsupported DTP path " << source;
+		return -EINVAL;
+	}
+	const bool compressed = source.front() == '/';
+	const std::string dtpPath = compressed ? source : dataDir_ + "/" + source;
+	if (dtp_.load(dtpPath, compressed ? DTP::Format::Compressed
+				       : DTP::Format::Raw) != 0) {
+		LOG(NxpNeoUguzziIPA, Error) << "Failed to load DTP " << dtpPath;
 		return -EINVAL;
 	}
 

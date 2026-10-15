@@ -23,6 +23,11 @@ namespace libcamera::ipa::nxpneo {
 class DTP
 {
 public:
+	enum class Format {
+		Raw,
+		Compressed,
+	};
+
 	DTP();
 
 	DTP(const DTP &) = delete;
@@ -30,14 +35,12 @@ public:
 	DTP(DTP &&) = delete;
 	DTP &operator=(DTP &&) = delete;
 
-	int load(const std::string &filename);
-	void *data() { return data_; }
-	std::size_t size() { return size_; }
+	int load(const std::string &filename, Format format = Format::Raw);
+	void *data() { return dataBuff_.empty() ? nullptr : dataBuff_.data(); }
+	std::size_t size() { return dataBuff_.size(); }
 
 private:
 	std::vector<uint8_t> dataBuff_;
-	void *data_;
-	std::size_t size_;
 };
 
 } /* namespace libcamera::ipa::nxpneo */
