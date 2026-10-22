@@ -99,13 +99,32 @@ sensors:
         dtp-file: database_ox05b1s_dual_2592-1944_10bpp.bin
         tuning-id: [ 2011, 2012 ]
         tuning-mode: 0
-  - model: tevr
+  # Match the board's I2C bus 3 entity and its DTP NVMEM device.
+  - entity: tevr 3-0048
     socket-port: 50020
     profiles:
       - resolution: [3840, 2160]
         bit-depth: 10
         mode: standard
-        dtp-file: /sys/bus/nvmem/devices/tevr-dtp-1-0048/nvmem
+        dtp-file: /sys/bus/nvmem/devices/tevr-dtp-3-0048/nvmem
+        tuning-id: 2010
+        tuning-mode: 0
+      - resolution: [1920, 1080]
+        bit-depth: 10
+        mode: standard
+        dtp-file: /sys/bus/nvmem/devices/tevr-dtp-3-0048/nvmem
+        tuning-id: 2010
+        tuning-mode: 0
+      - resolution: [1280, 720]
+        bit-depth: 10
+        mode: standard
+        dtp-file: /sys/bus/nvmem/devices/tevr-dtp-3-0048/nvmem
+        tuning-id: 2010
+        tuning-mode: 0
+      - resolution: [640, 480]
+        bit-depth: 10
+        mode: standard
+        dtp-file: /sys/bus/nvmem/devices/tevr-dtp-3-0048/nvmem
         tuning-id: 2010
         tuning-mode: 0
 ...
