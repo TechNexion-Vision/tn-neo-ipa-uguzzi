@@ -37,7 +37,8 @@ using namespace std::literals::chrono_literals;
 	 double gain(uint32_t gainCode) const override;
 
 	 void controlListSetAGC(
-				ControlList *ctrls, Duration exposure, double gain) const override;
+				ControlList *ctrls,
+				Span<const Duration> exposures, Span<const double> gains) override;
 
 	 int sensorControlsToMetaData(
 		const ControlList *sensorCtrls, ControlList *mdCtrls) const override;
@@ -86,7 +87,7 @@ using namespace std::literals::chrono_literals;
 	// 	 { V4L2_CID_OX03C10_EXPOSURE, { 3, false } },
 	// 	 { V4L2_CID_OX03C10_WB_GAIN, { 2, false } },
 	//  };
-	attributes_.rgbIr = false;
+	// attributes_.rgbIr = false;
 
 	 /*
 	  * Setup embedded data params
@@ -115,8 +116,14 @@ using namespace std::literals::chrono_literals;
  }
 
 void CameraHelperTEVR::controlListSetAGC(
-	ControlList *ctrls, Duration exposure, double gain) const
+	ControlList *ctrls,
+	Span<const Duration> exposures, Span<const double> gains)
 {
+	if (exposures.empty() || gains.empty())
+		return;
+
+	const Duration exposure = exposures[0];
+	const double gain = gains[0];
 	LOG(NxpCameraHelper, Debug)
 		<< "set Gain value: " << gain << ", gainCode: " << gainCode(gain);
 	ctrls->set(V4L2_CID_ANALOGUE_GAIN, static_cast<int32_t>(gainCode(gain)));
