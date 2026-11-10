@@ -1456,7 +1456,18 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 	}
 
 	/* Relative files are raw; only TEVR NVMEM paths contain DTPZ. */
-	const std::string &source = tuningInfo_->dtpFile;
+	std::string source = tuningInfo_->dtpFile;
+	if (source == "tevr-nvmem") {
+		constexpr char entityPrefix[] = "tevr ";
+		if (sensorModel_ != "tevr" ||
+		    sensorEntity_.compare(0, sizeof(entityPrefix) - 1, entityPrefix)) {
+			LOG(NxpNeoUguzziIPA, Error)
+				<< "Cannot resolve TEVR NVMEM for " << sensorEntity_;
+			return -EINVAL;
+		}
+		source = "/sys/bus/nvmem/devices/tevr-dtp-" +
+			 sensorEntity_.substr(sizeof(entityPrefix) - 1) + "/nvmem";
+	}
 	if (source.empty() || (source.front() == '/' && !isTevrNvmemPath(source))) {
 		LOG(NxpNeoUguzziIPA, Error) << "Unsupported DTP path " << source;
 		return -EINVAL;
