@@ -1,119 +1,109 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * camera_helper_tevr.c
+ * Copyright 2026 TechNexion Inc.
+ *
  * Helper class that performs sensor-specific parameter computations
- * for tevr module
+ * for technexion tevr module
  */
 
- #include <algorithm>
- #include <cmath>
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
 
- //#include <linux/tevr.h>
- #include <linux/v4l2-controls.h>
+#include <linux/v4l2-controls.h>
 
- #include <libcamera/base/log.h>
+#include <libcamera/base/log.h>
 
- #include "camera_helper.h"
-//  #include "md_parser_ox.h"
+#include "camera_helper.h"
+#include "tevr_gain_tables.h"
 
-//  #define Q8_1 (0x100U)
-//  #define Q10_1 (0x400U)
-//  #define Q16_1 (0x10000U)
-//
+#define V4L2_CID_USER_TEVR_BASE				(V4L2_CID_USER_BASE + 0x2000)
+#define V4L2_CID_TEVR_SENSOR_ID				(V4L2_CID_USER_TEVR_BASE + 2)
+
+#define SENSOR_CHIP_ID_ONSEMI_AR0235		0x1850U
+#define SENSOR_CHIP_ID_ONSEMI_AR0246		0x1F56U
+#define SENSOR_CHIP_ID_ONSEMI_AR0544		0x0453U
+#define SENSOR_CHIP_ID_ONSEMI_AR0830		0x0553U
+#define SENSOR_CHIP_ID_ONSEMI_AR1223		0x2F56U
+
 using namespace std::literals::chrono_literals;
 
- namespace libcamera {
+namespace libcamera {
 
- LOG_DECLARE_CATEGORY(NxpCameraHelper)
+LOG_DECLARE_CATEGORY(NxpCameraHelper)
 
- namespace nxp {
+namespace nxp {
 
- class CameraHelperTEVR : public CameraHelper
- {
- public:
-	 CameraHelperTEVR();
+class CameraHelperTEVR : public CameraHelper
+{
+public:
+	CameraHelperTEVR();
 
-	 uint32_t gainCode(double realGain) const override;
-	 double gain(uint32_t gainCode) const override;
+	uint32_t gainCode(double realGain) const override;
+	double gain(uint32_t gainCode) const override;
 
-	 void controlListSetAGC(
+	void controlListSetAGC(
 				ControlList *ctrls,
 				Span<const Duration> exposures, Span<const double> gains) override;
 
-	 int sensorControlsToMetaData(
+	int sensorControlsToMetaData(
 		const ControlList *sensorCtrls, ControlList *mdCtrls) const override;
 
-	 virtual void controlInfoMapGetExposureRange(
-		 const ControlInfoMap *ctrls, std::vector<Duration> *minExposure,
-		 std::vector<Duration> *maxExposure, std::vector<Duration> *defExposure) const;
+	virtual void controlInfoMapGetExposureRange(
+		const ControlInfoMap *ctrls, std::vector<Duration> *minExposure,
+		std::vector<Duration> *maxExposure, std::vector<Duration> *defExposure) const;
 
-	 virtual void controlInfoMapGetAnalogGainRange(
-		 const ControlInfoMap *ctrls, std::vector<double> *minGain,
-		 std::vector<double> *maxGain, std::vector<double> *defGain) const;
+	virtual void controlInfoMapGetAnalogGainRange(
+		const ControlInfoMap *ctrls, std::vector<double> *minGain,
+		std::vector<double> *maxGain, std::vector<double> *defGain) const;
 
-	 void setControlInfoMap(const ControlInfoMap *ctrls) override;
+	void setControlInfoMap(const ControlInfoMap *ctrls) override;
 
- private:
+private:
 	//  std::unique_ptr<MdParser> parser_;
 
-	/* Query the driver-reported max gain code once; subsequent calls are no-ops. */
-	void queryMaxGainCode(const ControlInfoMap *ctrls) const;
+	void queryGainCodeRange(const ControlInfoMap *ctrls) const;
 
+	const uint16_t *gainMilliDb_ = nullptr;
+	size_t gainCount_ = 0;
 	mutable bool gainRangeQueried_ = false;
 
-	/*
-	 * AR0830 GLOBAL_GAIN_CODE step. Not derivable from any V4L2/CCS control
-	 * exposed by the tevr driver (no gain-model coefficient control is
-	 * implemented), so this is fixed from AND90140-D Table 3.
-	 */
-	static constexpr double kGainStepDb = 0.375;
+	mutable bool gainRangeValid_ = false;
+	mutable uint32_t minGainCode_ = 0;
+	mutable uint32_t maxGainCode_ = 0;
+};
 
-	/* Default/fallback max gain code, used if V4L2_CID_ANALOGUE_GAIN range can't be queried. */
-	static constexpr uint32_t kMaxGainCode = 127;  /* AR0830 gain table defined range: 0..127 */
+CameraHelperTEVR::CameraHelperTEVR() = default;
 
-	/* Actual max gain code in use, updated from the sensor's control info when available. */
-	mutable uint32_t maxGainCode_ = kMaxGainCode;
- };
+uint32_t CameraHelperTEVR::gainCode(double realGain) const
+{
+	if (!gainRangeValid_)
+		return 0;
 
- CameraHelperTEVR::CameraHelperTEVR()
- {
-	 /* Adapt the default delayedControls for the tevr custom controls */
-	//  attributes_.delayedControlParams = {
-	// 	 { V4L2_CID_ANALOGUE_GAIN, { 3, false } },
-	// 	 { V4L2_CID_DIGITAL_GAIN, { 3, false } },
-	// 	 { V4L2_CID_EXPOSURE, { 3, false } },
-	// 	 { V4L2_CID_OX03C10_ANALOGUE_GAIN, { 3, false } },
-	// 	 { V4L2_CID_OX03C10_DIGITAL_GAIN, { 3, false } },
-	// 	 { V4L2_CID_OX03C10_EXPOSURE, { 3, false } },
-	// 	 { V4L2_CID_OX03C10_WB_GAIN, { 2, false } },
-	//  };
-	// attributes_.rgbIr = false;
+	if (!std::isfinite(realGain) || realGain <= 0.0)
+		return minGainCode_;
+	realGain = std::clamp(realGain, gain(minGainCode_), gain(maxGainCode_));
+	double target = 20000.0 * std::log10(realGain);
+	const uint16_t *first = gainMilliDb_ + minGainCode_;
+	const uint16_t *last = gainMilliDb_ + maxGainCode_ + 1;
+	auto upper = std::lower_bound(first, last, target);
+	if (upper == last)
+		return maxGainCode_;
+	uint32_t code = upper - gainMilliDb_;
+	if (upper != first && target - *(upper - 1) <= *upper - target)
+		--code;
+	return code;
+}
 
-	 /*
-	  * Setup embedded data params
-	  * \todo setup actual min/max values
-	  */
+double CameraHelperTEVR::gain(uint32_t code) const
+{
+	if (!gainRangeValid_)
+		return std::numeric_limits<double>::quiet_NaN();
 
-
-	//  parser_ = std::make_unique<MdParserOmniOx>(registerList);
-
-	 /* Note: gainType / gainConstants_ are unused */
- }
-
- uint32_t CameraHelperTEVR::gainCode(double realGain) const
- {
-	 /* AR0830 GLOBAL_GAIN_CODE: 0.375 dB/code (AND90140-D Table 3) */
-	 realGain = std::clamp(realGain, gain(0), gain(maxGainCode_));
-	 uint32_t code = static_cast<uint32_t>(std::lround(20.0 * std::log10(realGain) / kGainStepDb));
-	 return std::min(code, maxGainCode_);
- }
-
- double CameraHelperTEVR::gain(uint32_t gainCode) const
- {
-	 /* AR0830 GLOBAL_GAIN_CODE: 0.375 dB/code (AND90140-D Table 3) */
-	 gainCode = std::min(gainCode, maxGainCode_);
-	 return std::pow(10.0, gainCode * kGainStepDb / 20.0);
- }
+	code = std::clamp(code, minGainCode_, maxGainCode_);
+	return std::pow(10.0, gainMilliDb_[code] / 20000.0);
+}
 
 void CameraHelperTEVR::controlListSetAGC(
 	ControlList *ctrls,
@@ -138,7 +128,7 @@ void CameraHelperTEVR::controlListSetAGC(
 }
 
 int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
-						    ControlList *mdCtrls) const
+							ControlList *mdCtrls) const
 {
 	int ret = 0;
 
@@ -180,10 +170,10 @@ int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
 	return ret;
 }
 
- void CameraHelperTEVR::controlInfoMapGetExposureRange(
-	 const ControlInfoMap *ctrls, std::vector<Duration> *minExposure,
-	 std::vector<Duration> *maxExposure, std::vector<Duration> *defExposure) const
- {
+void CameraHelperTEVR::controlInfoMapGetExposureRange(
+	const ControlInfoMap *ctrls, std::vector<Duration> *minExposure,
+	std::vector<Duration> *maxExposure, std::vector<Duration> *defExposure) const
+{
 	int32_t minExposureUs = 0;
 	int32_t maxExposureUs = 0;
 	int32_t defExposureUs = 0;
@@ -194,7 +184,7 @@ int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
 		maxExposureUs = it->second.max().get<int32_t>();
 		defExposureUs = it->second.def().get<int32_t>();
 		if (minExposureUs < 0 || maxExposureUs < minExposureUs ||
-		    defExposureUs < minExposureUs || defExposureUs > maxExposureUs) {
+			defExposureUs < minExposureUs || defExposureUs > maxExposureUs) {
 			LOG(NxpCameraHelper, Error)
 				<< "Invalid V4L2 exposure range: min=" << minExposureUs
 				<< " max=" << maxExposureUs << " default=" << defExposureUs;
@@ -213,64 +203,97 @@ int CameraHelperTEVR::sensorControlsToMetaData(const ControlList *sensorCtrls,
 
 	defExposure->clear();
 	defExposure->push_back(defExposureUs * 1.0us);
- }
+}
 
- void CameraHelperTEVR::queryMaxGainCode(const ControlInfoMap *ctrls) const
- {
+void CameraHelperTEVR::queryGainCodeRange(const ControlInfoMap *ctrls) const
+{
 	if (gainRangeQueried_)
 		return;
+
 	gainRangeQueried_ = true;
+	gainRangeValid_ = false;
 
-	/*
-	 * Prefer the max gain code reported by the driver over the compile-time
-	 * default, following the same pattern as CameraHelper's base
-	 * implementation (see camera_helper.cpp).
-	 */
+	if (!gainMilliDb_ || !gainCount_)
+		return;
+
 	const auto it = ctrls->find(V4L2_CID_ANALOGUE_GAIN);
-	if (it != ctrls->end()) {
-		maxGainCode_ = it->second.max().get<int32_t>();
-		LOG(NxpCameraHelper, Info)
-			<< "V4L2_CID_ANALOGUE_GAIN queried from sensor, max gain code: "
-			<< maxGainCode_;
-	} else {
-		LOG(NxpCameraHelper, Error)
-			<< "V4L2_CID_ANALOGUE_GAIN not supported, using default max gain code "
-			<< kMaxGainCode;
+	if (it == ctrls->end()) {
+		LOG(NxpCameraHelper, Error) << "TEVR analogue gain control is missing";
+		return;
 	}
- }
+	int32_t min = it->second.min().get<int32_t>();
+	int32_t max = it->second.max().get<int32_t>();
+	int32_t def = it->second.def().get<int32_t>();
+	if (min < 0 || max < min || static_cast<size_t>(max) >= gainCount_ ||
+	    def < min || def > max) {
+		LOG(NxpCameraHelper, Error)
+			<< "TEVR gain codes do not fit selected chip table: "
+			<< min << ", " << max << ", " << def;
+		return;
+	}
+	minGainCode_ = min;
+	maxGainCode_ = max;
+	gainRangeValid_ = true;
+}
 
- void CameraHelperTEVR::setControlInfoMap(const ControlInfoMap *ctrls)
- {
-	 queryMaxGainCode(ctrls);
- }
+void CameraHelperTEVR::setControlInfoMap(const ControlInfoMap *ctrls)
+{
+	/* Do not keep a previous sensor's table after a failed reconfiguration. */
+	gainMilliDb_ = nullptr;
+	gainCount_ = 0;
+	minGainCode_ = maxGainCode_ = 0;
+	gainRangeQueried_ = false;
+	gainRangeValid_ = false;
 
- void CameraHelperTEVR::controlInfoMapGetAnalogGainRange(
-	 const ControlInfoMap *ctrls, std::vector<double> *minGain,
-	 std::vector<double> *maxGain, std::vector<double> *defGain) const
- {
-	queryMaxGainCode(ctrls);
+	const auto sensor = ctrls->find(V4L2_CID_TEVR_SENSOR_ID);
+	if (sensor == ctrls->end() || sensor->second.def().isNone()) {
+		LOG(NxpCameraHelper, Error) << "TEVR Sensor ID control is missing";
+		return;
+	}
+	/* The driver exposes a read-only, constant min=max=default identity. */
+	int32_t sensorId = sensor->second.def().get<int32_t>();
+	if (sensor->second.min().isNone() || sensor->second.max().isNone() ||
+	    sensor->second.min().get<int32_t>() != sensorId ||
+	    sensor->second.max().get<int32_t>() != sensorId) {
+		LOG(NxpCameraHelper, Error) << "Invalid constant TEVR Sensor ID control";
+		return;
+	}
 
-	//  /* Fixup HCG gain with conversion ratio */
-	//  const uint32_t sensorConversionRatioQ16 = calcConvRatio(kConvGainQ16);
-	//  double convGain = static_cast<double>(sensorConversionRatioQ16) / Q16_1;
+	switch (sensorId) {
+	case SENSOR_CHIP_ID_ONSEMI_AR0830:
+		gainMilliDb_ = kAR0830GainMilliDb;
+		gainCount_ = sizeof(kAR0830GainMilliDb) / sizeof(kAR0830GainMilliDb[0]);
+		break;
+	case SENSOR_CHIP_ID_ONSEMI_AR0544:
+		gainMilliDb_ = kAR0544GainMilliDb;
+		gainCount_ = sizeof(kAR0544GainMilliDb) / sizeof(kAR0544GainMilliDb[0]);
+		break;
+	default:
+		LOG(NxpCameraHelper, Error)
+			<< "No TEVR gain table for Sensor ID " << utils::hex(sensorId);
+		return;
+	}
+	LOG(NxpCameraHelper, Info)
+		<< "TEVR Sensor ID " << utils::hex(sensorId)
+		<< ": gain table entries=" << gainCount_;
+	queryGainCodeRange(ctrls);
+}
 
-	//  /* \todo Append short and very short analog gain values */
-	 minGain->clear();
-	 minGain->push_back(gain(0));
-	//  minGain->push_back(kMinAnalogGain * convGain);
+void CameraHelperTEVR::controlInfoMapGetAnalogGainRange(
+	const ControlInfoMap *ctrls, std::vector<double> *minGain,
+	std::vector<double> *maxGain, std::vector<double> *defGain) const
+{
+	minGain->clear();
+	maxGain->clear();
+	defGain->clear();
+	queryGainCodeRange(ctrls);
+	if (!gainRangeValid_)
+		return;
+	CameraHelper::controlInfoMapGetAnalogGainRange(ctrls, minGain, maxGain, defGain);
+}
 
-	 maxGain->clear();
-	 maxGain->push_back(gain(maxGainCode_));
-	//  maxGain->push_back(kMaxAnalogGain * convGain);
+REGISTER_CAMERA_HELPER("tevr", CameraHelperTEVR)
 
-	 defGain->clear();
-	 defGain->push_back(gain(0));
-	//  defGain->push_back(kDefAnalogGain * convGain);
- }
+} /* namespace nxp */
 
-
- REGISTER_CAMERA_HELPER("tevr", CameraHelperTEVR)
-
- } /* namespace nxp */
-
- } /* namespace libcamera */
+} /* namespace libcamera */

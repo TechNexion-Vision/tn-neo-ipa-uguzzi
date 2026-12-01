@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <stddef.h>
 #include <stdint.h>
@@ -286,6 +287,14 @@ private:
 	ControlInfoMap sensorControls_;
 	ControlInfoMap lensControls_;
 
+	bool aeEnabled_{ true };
+	std::map<uint32_t, ControlList> pendingControls_;
+	bool manualSupported_{ false };
+	int32_t manualExposureUs_{ 1 };
+	double manualGain_{ 1.0 };
+	ControlInfoMap::Map manualControlInfo_;
+	ControlInfoMap::Map manualControls(const ControlInfoMap &sensorControls);
+
 	std::optional<int32_t> lensHwPosition_;
 
 	ControlList mdControls_;
@@ -327,7 +336,9 @@ const std::map<const IPACameraContext, unsigned int> kTuningIdRgbIrMap = {
 };
 
 /* List of controls handled by the NeoNxp IPA */
-const ControlInfoMap::Map nxpneoControls{};
+const ControlInfoMap::Map nxpneoControls{
+	{ &controls::AeEnable, ControlInfo(false, true, true) },
+};
 
 } /* namespace */
 
@@ -1230,9 +1241,21 @@ void IPANxpNeo::setControls(uint32_t frame)
 		exposures.push_back(exposure);
 		gains.push_back(gain);
 	}
-	camHelper_->controlListSetAGC(&ctrls,
-				      Span<Duration>(exposures),
-				      Span<double>(gains));
+	if (manualSupported_ && !aeEnabled_) {
+		exposures[0] = manualExposureUs_ * 1.0us;
+		gains[0] = manualGain_;
+	}
+	if (manualSupported_ || aeEnabled_ ||
+	    context_.configuration.pipelineMode != IPAPipelineMode::Standard) {
+		camHelper_->controlListSetAGC(&ctrls, Span<Duration>(exposures),
+					      Span<double>(gains));
+		if (manualSupported_) {
+			/* Hold the last selected, quantized values when AE is disabled. */
+			manualExposureUs_ = ctrls.get(V4L2_CID_EXPOSURE).get<int32_t>();
+			manualGain_ = camHelper_->gain(
+				ctrls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>());
+		}
+	}
 
 	/* WB gains only apply to RGB stream. */
 	unsigned int channelRgb = uguzziChannelMap_.at(IPACameraContext::Rgb);
@@ -1298,6 +1321,37 @@ bool IPANxpNeo::libcameraCfa2UguzziBayerPattern(
 	return result;
 }
 
+ControlInfoMap::Map IPANxpNeo::manualControls(const ControlInfoMap &sensorControls)
+{
+	ControlInfoMap::Map info;
+	if (sensorModel_ != "tevr")
+		return info;
+	auto exposure = sensorControls.find(V4L2_CID_EXPOSURE);
+	auto gain = sensorControls.find(V4L2_CID_ANALOGUE_GAIN);
+	if (exposure == sensorControls.end() || gain == sensorControls.end())
+		return info;
+
+	camHelper_->setControlInfoMap(&sensorControls);
+	std::vector<double> minGains, maxGains, defGains;
+	camHelper_->controlInfoMapGetAnalogGainRange(&sensorControls,
+						   &minGains, &maxGains, &defGains);
+	/* This manual-control implementation supports one Standard exposure. */
+	if (minGains.size() != 1 || maxGains.size() != 1 || defGains.size() != 1)
+		return info;
+	float minGain = minGains.front();
+	float maxGain = maxGains.front();
+	float defGain = defGains.front();
+	if (exposure->second.min().get<int32_t>() <= 0 ||
+	    !std::isfinite(minGain) || !std::isfinite(maxGain) ||
+	    !std::isfinite(defGain) || minGain < 1.0f || maxGain < minGain ||
+	    defGain < minGain || defGain > maxGain)
+		return info;
+
+	info.emplace(&controls::ExposureTime, exposure->second);
+	info.emplace(&controls::AnalogueGain, ControlInfo(minGain, maxGain, defGain));
+	return info;
+}
+
 int IPANxpNeo::init(const IPASettings &settings, const InitParams &params,
 		    ControlInfoMap *ipaControls,
 		    SensorConfig *sensorConfig)
@@ -1339,8 +1393,14 @@ int IPANxpNeo::init(const IPASettings &settings, const InitParams &params,
 		return -ENODEV;
 	}
 
-	/* \note no user controls are supported */
+	/* Expose supported controls before configure, including to GStreamer. */
 	ControlInfoMap::Map ctrlMap = nxpneoControls;
+	ControlInfoMap::Map manualInfo = manualControls(params.sensorControls);
+	if (sensorModel_ == "tevr" && manualInfo.empty()) {
+		LOG(NxpNeoUguzziIPA, Error) << "TEVR helper has no valid gain model/range";
+		return -EINVAL;
+	}
+	ctrlMap.insert(manualInfo.begin(), manualInfo.end());
 	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
 
 	/* Initialize SensorConfig parameters */
@@ -1393,6 +1453,24 @@ int IPANxpNeo::init(const IPASettings &settings, const InitParams &params,
 
 int IPANxpNeo::start()
 {
+	pendingControls_.clear();
+	context_.frameContext = {};
+	aeEnabled_ = true;
+
+	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard) {
+		uguzzi_configuration_t cfg{};
+		cfg.channel_id = uguzziChannelMap_.at(IPACameraContext::Rgb);
+		cfg.config_id = CMD_AEC_PROCESSING_MODE;
+		cfg.config_val = 0; /* NORMAL */
+		int ret = uguzzi_config(&cfg);
+		mConfigChanged = true;
+		if (ret) {
+			LOG(NxpNeoUguzziIPA, Error)
+				<< "Failed to enable AEC at stream start: " << ret;
+			return ret;
+		}
+	}
+
 	int err = getUguzziInitialSettings();
 	if (err)
 		return err;
@@ -1404,6 +1482,8 @@ int IPANxpNeo::start()
 
 void IPANxpNeo::stop()
 {
+	pendingControls_.clear();
+	context_.frameContext = {};
 }
 
 int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
@@ -1412,7 +1492,7 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 {
 	int ret = 0;
 	const IPACameraSensorInfo *sensorInfo = &ipaConfig.sensorInfo;
-	(void)ipaControls;
+	// (void)ipaControls;
 
 	if (!enabled_) {
 		LOG(NxpNeoUguzziIPA, Error) << "IPA for sensor "
@@ -1434,6 +1514,7 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 	setSessionConfiguration(ipaConfig);
 
 	/* Assign the uguzzi channel with the camera context type. */
+	uguzziChannelMap_.clear();
 	uguzziChannelMap_[IPACameraContext::Rgb] = 0;
 	if (ipaConfig.mode == IPAPipelineMode::RgbIrDual)
 		uguzziChannelMap_[IPACameraContext::Ir] = 1;
@@ -1558,6 +1639,19 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 	ispStatPkg_ = {};
 	embDataPkg_ = {};
 
+	ControlInfoMap::Map ctrlMap;
+	manualControlInfo_.clear();
+	if (ipaConfig.mode == IPAPipelineMode::Standard) {
+		ctrlMap = nxpneoControls;
+		manualControlInfo_ = manualControls(sensorControls_);
+		if (sensorModel_ == "tevr" && manualControlInfo_.empty())
+			return -EINVAL;
+		ctrlMap.insert(manualControlInfo_.begin(), manualControlInfo_.end());
+	}
+	manualSupported_ = !manualControlInfo_.empty();
+	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
+	pendingControls_.clear();
+
 	return 0;
 }
 
@@ -1585,8 +1679,12 @@ void IPANxpNeo::unmapBuffers(const std::vector<unsigned int> &ids)
 
 void IPANxpNeo::queueRequest(const uint32_t frame, const ControlList &controls)
 {
-	(void)frame;
-	(void)controls;
+	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard &&
+	    (controls.contains(controls::AeEnable.id()) ||
+	     (manualSupported_ &&
+	      (controls.contains(controls::ExposureTime.id()) ||
+	       controls.contains(controls::AnalogueGain.id())))))
+		pendingControls_.insert_or_assign(frame, controls);
 
 	/* Clear the IPA frame context before processing a new frame. */
 	context_.frameContext = {};
@@ -1706,6 +1804,49 @@ void IPANxpNeo::processStats(const uint32_t frame, const IPACameraContext contex
 
 	const NxpNeoStats stats(buffers_.at(statsBufferId).planes()[0]);
 	prepareUguzziStats(channel, &stats);
+
+	/* Apply complete requests in order; AeEnable is resolved before values. */
+	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard &&
+	    context == IPACameraContext::Rgb) {
+		auto it = pendingControls_.begin();
+		while (it != pendingControls_.end() && it->first <= frame) {
+			ControlList request = std::move(it->second);
+			it = pendingControls_.erase(it);
+			bool requested = request.get(controls::AeEnable).value_or(aeEnabled_);
+			if (requested != aeEnabled_) {
+				uguzzi_configuration_t cfg{};
+				cfg.channel_id = channel;
+				cfg.config_id = CMD_AEC_PROCESSING_MODE;
+				cfg.config_val = requested ? 0 : 2;
+				int ret = uguzzi_config(&cfg);
+				mConfigChanged = true;
+				if (ret) {
+					LOG(NxpNeoUguzziIPA, Error)
+						<< "Failed to set AeEnable for frame "
+						<< frame << ": " << ret;
+					continue;
+				}
+				aeEnabled_ = requested;
+			}
+			/* Values supplied while AE is enabled are not retained. */
+			if (!aeEnabled_ && manualSupported_) {
+				if (const auto exposure = request.get(controls::ExposureTime)) {
+					const ControlInfo &info = manualControlInfo_.at(&controls::ExposureTime);
+					manualExposureUs_ = std::clamp(*exposure,
+						info.min().get<int32_t>(), info.max().get<int32_t>());
+				}
+				if (const auto gain = request.get(controls::AnalogueGain)) {
+					if (std::isfinite(*gain)) {
+						const ControlInfo &info = manualControlInfo_.at(&controls::AnalogueGain);
+						manualGain_ = std::clamp(*gain,
+							info.min().get<float>(), info.max().get<float>());
+					} else {
+						LOG(NxpNeoUguzziIPA, Warning) << "Invalid AnalogueGain";
+					}
+				}
+			}
+		}
+	}
 
 	int err = processUguzzi(channel);
 	if (err)
