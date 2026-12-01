@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <sstream>
 #include <stddef.h>
@@ -205,6 +206,11 @@ private:
 	void updateAwbStatType(unsigned int channel);
 	int processUguzzi(unsigned int channel);
 
+	bool configureControl(unsigned int channel, uguzzi_cfg_cmd_t command,
+			      int32_t value);
+	int resetIspControls(unsigned int channel);
+	void applyIspControls(unsigned int channel, const ControlList &request);
+
 	void setInitialControls();
 	void setControls(uint32_t frame);
 	bool libcameraCfa2UguzziBayerPattern(uint32_t cfa,
@@ -288,6 +294,10 @@ private:
 	ControlInfoMap lensControls_;
 
 	bool aeEnabled_{ true };
+	bool awbEnabled_{ true };
+	int32_t manualColourTemperature_{ 0 }; /* uGuzzi: 0 means auto. */
+	int32_t flickerMode_{ controls::FlickerOff };
+	int32_t flickerPeriod_{ 0 };
 	std::map<uint32_t, ControlList> pendingControls_;
 	bool manualSupported_{ false };
 	int32_t manualExposureUs_{ 1 };
@@ -335,9 +345,28 @@ const std::map<const IPACameraContext, unsigned int> kTuningIdRgbIrMap = {
 	{ IPACameraContext::Ir, 1 },
 };
 
+const std::array<ControlValue, 2> kFlickerModes = {
+	ControlValue(static_cast<int32_t>(controls::FlickerOff)),
+	ControlValue(static_cast<int32_t>(controls::FlickerManual)),
+};
+const std::array<ControlValue, 3> kFlickerPeriods = {
+	ControlValue(int32_t{ 0 }), ControlValue(int32_t{ 8333 }),
+	ControlValue(int32_t{ 10000 }),
+};
 /* List of controls handled by the NeoNxp IPA */
 const ControlInfoMap::Map nxpneoControls{
 	{ &controls::AeEnable, ControlInfo(false, true, true) },
+	{ &controls::Brightness, ControlInfo(-1.0f, 1.0f, 0.0f) },
+	{ &controls::Contrast, ControlInfo(0.0f, 2.0f, 1.0f) },
+	{ &controls::Saturation, ControlInfo(0.0f, 2.0f, 1.0f) },
+	{ &controls::Sharpness, ControlInfo(0.0f, 2.0f, 1.0f) },
+	{ &controls::AwbEnable, ControlInfo(false, true, true) },
+	/* No fixed default colour temperature while AWB is enabled. */
+	{ &controls::ColourTemperature, ControlInfo(int32_t{ 1000 }, int32_t{ 20000 }) },
+	{ &controls::AeFlickerMode,
+	  ControlInfo(Span<const ControlValue>(kFlickerModes), kFlickerModes[0]) },
+	{ &controls::AeFlickerPeriod,
+	  ControlInfo(Span<const ControlValue>(kFlickerPeriods), kFlickerPeriods[0]) },
 };
 
 } /* namespace */
@@ -1205,6 +1234,136 @@ void IPANxpNeo::processLiveControl(unsigned int channel, const NxpNeoStats *stat
 }
 #endif
 
+/*
+ * Commands are issued on the IPA thread, between uguzzi_process() calls.
+ * A static-parameter error can leave the descriptor changed even though DTP
+ * lookup failed. Log it; never claim that a successful call proves an image
+ * effect, as that also requires a DTP which uses the parameter.
+ */
+bool IPANxpNeo::configureControl(unsigned int channel, uguzzi_cfg_cmd_t command,
+				 int32_t value)
+{
+	uguzzi_configuration_t cfg{};
+	cfg.channel_id = channel;
+	cfg.config_id = command;
+	cfg.config_val = value;
+	int ret = uguzzi_config(&cfg);
+	mConfigChanged = true;
+	if (ret)
+		LOG(NxpNeoUguzziIPA, Error)
+			<< "uGuzzi config " << command << " = " << value
+			<< " failed: " << ret
+			<< "; descriptor may have changed; check DTP tuning";
+	return !ret;
+}
+
+int IPANxpNeo::resetIspControls(unsigned int channel)
+{
+	if (!configureControl(channel, CMD_MANUAL_COLOR_TEMP, 0) ||
+	    !configureControl(channel, CMD_AWB_PROCESSING_MODE, 0) ||
+	    !configureControl(channel, CMD_AE_FLICKER_MODE, UGUZZI_MAINS_FREQ_UNKNOWN))
+		return -EINVAL;
+
+	awbEnabled_ = true;
+	manualColourTemperature_ = 0;
+	flickerMode_ = controls::FlickerOff;
+	flickerPeriod_ = 0;
+
+	/* TT guide section 4.3: neutral = 50, full scale = 0..100. */
+	for (auto command : { CMD_BRIGHTNESS, CMD_CONTRAST,
+			      CMD_SATURATION, CMD_SHARPNESS })
+		configureControl(channel, command, 50);
+
+	/* Missing image-adjustment tuning must not prevent streaming. */
+	return 0;
+}
+
+void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &request)
+{
+	struct ImageControl {
+		const Control<float> *id;
+		uguzzi_cfg_cmd_t command;
+		float offset;
+	};
+	static const ImageControl imageControls[] = {
+		{ &controls::Brightness, CMD_BRIGHTNESS, 1.0f },
+		{ &controls::Contrast, CMD_CONTRAST, 0.0f },
+		{ &controls::Saturation, CMD_SATURATION, 0.0f },
+		{ &controls::Sharpness, CMD_SHARPNESS, 0.0f },
+	};
+	for (const auto &control : imageControls) {
+		auto value = request.get(*control.id);
+		if (!value)
+			continue;
+		if (!std::isfinite(*value)) {
+			LOG(NxpNeoUguzziIPA, Warning)
+				<< "Invalid " << control.id->name();
+			continue;
+		}
+		const ControlInfo &info = nxpneoControls.at(control.id);
+		float clamped = std::clamp(*value, info.min().get<float>(),
+					 info.max().get<float>());
+		int32_t percent = std::lround((clamped + control.offset) * 50.0f);
+		configureControl(channel, control.command, percent);
+	}
+
+	/* Resolve AwbEnable first, regardless of order within the ControlList. */
+	bool awb = request.get(controls::AwbEnable).value_or(awbEnabled_);
+	int32_t temperature = awb ? 0 : manualColourTemperature_;
+	if (auto requested = request.get(controls::ColourTemperature)) {
+		if (awb) {
+			LOG(NxpNeoUguzziIPA, Debug) << "Ignoring ColourTemperature with AWB enabled";
+		} else if (*requested < 1000 || *requested > 20000) {
+			LOG(NxpNeoUguzziIPA, Warning) << "ColourTemperature must be 1000..20000 K";
+		} else {
+			temperature = *requested;
+		}
+	}
+	if (awb != awbEnabled_ || temperature != manualColourTemperature_) {
+		/*
+		 * LOCK freezes the last auto result. A manual temperature needs the
+		 * algorithm in NORMAL to derive WB gains from that fixed temperature.
+		 * CMD_MANUAL_COLOR_TEMP overrides scene temperature estimation.
+		 */
+		int32_t processing = (awb || temperature) ? 0 : 1;
+		if (configureControl(channel, CMD_MANUAL_COLOR_TEMP, temperature) &&
+		    configureControl(channel, CMD_AWB_PROCESSING_MODE, processing)) {
+			awbEnabled_ = awb;
+			manualColourTemperature_ = temperature;
+		} else {
+			/* Best-effort restore; uGuzzi offers no atomic config batch. */
+			configureControl(channel, CMD_MANUAL_COLOR_TEMP, manualColourTemperature_);
+			configureControl(channel, CMD_AWB_PROCESSING_MODE,
+					 (awbEnabled_ || manualColourTemperature_) ? 0 : 1);
+		}
+	}
+
+	int32_t mode = request.get(controls::AeFlickerMode).value_or(flickerMode_);
+	int32_t period = request.get(controls::AeFlickerPeriod).value_or(flickerPeriod_);
+	if (mode != controls::FlickerOff && mode != controls::FlickerManual) {
+		LOG(NxpNeoUguzziIPA, Warning) << "Only FlickerOff/FlickerManual are supported";
+		return;
+	}
+	if (period != 0 && period != 8333 && period != 10000) {
+		LOG(NxpNeoUguzziIPA, Warning) << "AeFlickerPeriod must be 0, 8333 or 10000 us";
+		return;
+	}
+	if (mode == flickerMode_ && period == flickerPeriod_)
+		return;
+
+	auto mains = [](int32_t selectedMode, int32_t selectedPeriod) {
+		if (selectedMode != controls::FlickerManual || !selectedPeriod)
+			return UGUZZI_MAINS_FREQ_UNKNOWN;
+		return selectedPeriod == 10000 ? UGUZZI_MAINS_FREQ_50HZ : UGUZZI_MAINS_FREQ_60HZ;
+	};
+	if (configureControl(channel, CMD_AE_FLICKER_MODE, mains(mode, period))) {
+		flickerMode_ = mode;
+		flickerPeriod_ = period; /* Retained even while flicker avoidance is off. */
+	} else {
+		configureControl(channel, CMD_AE_FLICKER_MODE, mains(flickerMode_, flickerPeriod_));
+	}
+}
+
 void IPANxpNeo::setInitialControls()
 {
 	setControls(0);
@@ -1469,6 +1628,9 @@ int IPANxpNeo::start()
 				<< "Failed to enable AEC at stream start: " << ret;
 			return ret;
 		}
+		ret = resetIspControls(cfg.channel_id);
+		if (ret)
+			return ret;
 	}
 
 	int err = getUguzziInitialSettings();
@@ -1680,10 +1842,7 @@ void IPANxpNeo::unmapBuffers(const std::vector<unsigned int> &ids)
 void IPANxpNeo::queueRequest(const uint32_t frame, const ControlList &controls)
 {
 	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard &&
-	    (controls.contains(controls::AeEnable.id()) ||
-	     (manualSupported_ &&
-	      (controls.contains(controls::ExposureTime.id()) ||
-	       controls.contains(controls::AnalogueGain.id())))))
+	    !controls.empty())
 		pendingControls_.insert_or_assign(frame, controls);
 
 	/* Clear the IPA frame context before processing a new frame. */
@@ -1812,6 +1971,7 @@ void IPANxpNeo::processStats(const uint32_t frame, const IPACameraContext contex
 		while (it != pendingControls_.end() && it->first <= frame) {
 			ControlList request = std::move(it->second);
 			it = pendingControls_.erase(it);
+			applyIspControls(channel, request);
 			bool requested = request.get(controls::AeEnable).value_or(aeEnabled_);
 			if (requested != aeEnabled_) {
 				uguzzi_configuration_t cfg{};
