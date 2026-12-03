@@ -369,6 +369,31 @@ const ControlInfoMap::Map nxpneoControls{
 	  ControlInfo(Span<const ControlValue>(kFlickerPeriods), kFlickerPeriods[0]) },
 };
 
+/*
+ * TODO: TechNexion vendor controls (libcamera control_ids_technexion.yaml).
+ * The names are defined in libcamera, but no behaviour exists yet. Do not
+ * add them to nxpneoControls until applyIspControls() implements them: a
+ * listed control is shown to applications as available.
+ *
+ * { &controls::technexion::AutoExposureTimeLowerLimit, ControlInfo(min, max) },
+ * { &controls::technexion::AutoExposureTimeUpperLimit, ControlInfo(min, max) },
+ *	Exposure time limits for AE, in us. No uGuzzi command exists for an
+ *	exposure min/max yet (uguzzi_config_cmd.h). Range from the sensor
+ *	exposure limits.
+ * { &controls::technexion::AutoTargetBrightness, ControlInfo(0, max, 0) },
+ *	AE target level. Would map to CMD_MANUAL_Y_LEVEL (0 = tuned target);
+ *	the scale of the value is not documented in uguzzi_config_cmd.h.
+ * { &controls::technexion::AutoGainLowerLimit, ControlInfo(min, max) },
+ * { &controls::technexion::AutoGainUpperLimit, ControlInfo(min, max) },
+ *	Analogue gain limits for AE, linear like AnalogueGain. No uGuzzi
+ *	command exists yet. Range from the sensor gain table.
+ *
+ * Core controls that libcamerasrc now exposes but this IPA does not list:
+ * - controls::HdrMode: needs a TEVR HDR sensor mode and profile.
+ * - controls::LensShadingCorrectionEnable: no uGuzzi command identified.
+ * A special-effect control has no name yet; it would map to CMD_EFFECT.
+ */
+
 } /* namespace */
 
 namespace {
@@ -1280,6 +1305,15 @@ int IPANxpNeo::resetIspControls(unsigned int channel)
 
 void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &request)
 {
+	/*
+	 * TODO: TechNexion vendor controls, see the note after nxpneoControls.
+	 * - technexion::AutoTargetBrightness -> CMD_MANUAL_Y_LEVEL
+	 * - technexion::AutoExposureTimeLowerLimit / UpperLimit -> needs a new
+	 *   uGuzzi command (none for exposure min/max today)
+	 * - technexion::AutoGainLowerLimit / UpperLimit -> needs a new uGuzzi
+	 *   command (none for gain min/max today)
+	 * - HdrMode, LensShadingCorrectionEnable: see the same note
+	 */
 	struct ImageControl {
 		const Control<float> *id;
 		uguzzi_cfg_cmd_t command;
@@ -1841,6 +1875,10 @@ void IPANxpNeo::unmapBuffers(const std::vector<unsigned int> &ids)
 
 void IPANxpNeo::queueRequest(const uint32_t frame, const ControlList &controls)
 {
+	/*
+	 * TODO: technexion:: vendor controls arrive here only once they are
+	 * listed in nxpneoControls; they are then applied in applyIspControls().
+	 */
 	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard &&
 	    !controls.empty())
 		pendingControls_.insert_or_assign(frame, controls);
