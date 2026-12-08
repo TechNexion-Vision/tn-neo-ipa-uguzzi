@@ -293,7 +293,9 @@ private:
 	ControlInfoMap sensorControls_;
 	ControlInfoMap lensControls_;
 
-	bool aeEnabled_{ true };
+	bool aecRunning_{ true };
+	bool exposureAuto_{ true };
+	bool gainAuto_{ true };
 	bool awbEnabled_{ true };
 	int32_t manualColourTemperature_{ 0 }; /* uGuzzi: 0 means auto. */
 	int32_t flickerMode_{ controls::FlickerOff };
@@ -352,6 +354,14 @@ const std::array<ControlValue, 2> kFlickerModes = {
 const std::array<ControlValue, 3> kFlickerPeriods = {
 	ControlValue(int32_t{ 0 }), ControlValue(int32_t{ 8333 }),
 	ControlValue(int32_t{ 10000 }),
+};
+const std::array<ControlValue, 2> kExposureTimeModes = {
+	ControlValue(static_cast<int32_t>(controls::ExposureTimeModeAuto)),
+	ControlValue(static_cast<int32_t>(controls::ExposureTimeModeManual)),
+};
+const std::array<ControlValue, 2> kAnalogueGainModes = {
+	ControlValue(static_cast<int32_t>(controls::AnalogueGainModeAuto)),
+	ControlValue(static_cast<int32_t>(controls::AnalogueGainModeManual)),
 };
 /* List of controls handled by the NeoNxp IPA */
 const ControlInfoMap::Map nxpneoControls{
@@ -1434,16 +1444,53 @@ void IPANxpNeo::setControls(uint32_t frame)
 		exposures.push_back(exposure);
 		gains.push_back(gain);
 	}
-	if (manualSupported_ && !aeEnabled_) {
-		exposures[0] = manualExposureUs_ * 1.0us;
-		gains[0] = manualGain_;
+	// if (manualSupported_ && !aeEnabled_) {
+	// 	exposures[0] = manualExposureUs_ * 1.0us;
+	// 	gains[0] = manualGain_;
+	// }
+	// if (manualSupported_ || aeEnabled_ ||
+	if (manualSupported_) {
+		if (!exposureAuto_ && !gainAuto_) {
+			/* Mode 1: Full Manual (manual exposure + manual gain) */
+			exposures[0] = manualExposureUs_ * 1.0us;
+			gains[0] = manualGain_;
+		} else if (!exposureAuto_ && gainAuto_) {
+			/*
+			 * Mode 2: AGC (manual exposure + auto gain).
+			 * Re-distribute uGuzzi total exposure target onto analogue gain
+			 * while holding exposure time fixed at manualExposureUs_.
+			 */
+			const double targetTotalExpUs = (exposures[0] / 1.0us) * gains[0];
+			const double fixedExpUs = static_cast<double>(std::max(manualExposureUs_, 1));
+			const ControlInfo &gainInfo = manualControlInfo_.at(&controls::AnalogueGain);
+			exposures[0] = manualExposureUs_ * 1.0us;
+			gains[0] = std::clamp(targetTotalExpUs / fixedExpUs,
+					      static_cast<double>(gainInfo.min().get<float>()),
+					      static_cast<double>(gainInfo.max().get<float>()));
+		} else if (exposureAuto_ && !gainAuto_) {
+			/*
+			 * Auto exposure + manual gain: re-distribute uGuzzi total
+			 * exposure target onto exposure time while holding gain fixed.
+			 */
+			const double targetTotalExpUs = (exposures[0] / 1.0us) * gains[0];
+			const double fixedGain = std::max(manualGain_, 1.0);
+			const ControlInfo &expInfo = manualControlInfo_.at(&controls::ExposureTime);
+			const double autoExpClamped = std::clamp(
+				targetTotalExpUs / fixedGain,
+				static_cast<double>(expInfo.min().get<int32_t>()),
+				static_cast<double>(expInfo.max().get<int32_t>()));
+			const int32_t autoExpUs = static_cast<int32_t>(std::lround(autoExpClamped));
+			exposures[0] = autoExpUs * 1.0us;
+			gains[0] = manualGain_;
+		}
+		/* Mode 3: Full Auto (exposureAuto_ && gainAuto_) uses uGuzzi output directly. */
 	}
-	if (manualSupported_ || aeEnabled_ ||
+	if (manualSupported_ || aecRunning_ ||
 	    context_.configuration.pipelineMode != IPAPipelineMode::Standard) {
 		camHelper_->controlListSetAGC(&ctrls, Span<Duration>(exposures),
 					      Span<double>(gains));
 		if (manualSupported_) {
-			/* Hold the last selected, quantized values when AE is disabled. */
+			/* Hold the last selected, quantized values for flickerless Auto->Manual transitions. */
 			manualExposureUs_ = ctrls.get(V4L2_CID_EXPOSURE).get<int32_t>();
 			manualGain_ = camHelper_->gain(
 				ctrls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>());
@@ -1540,6 +1587,12 @@ ControlInfoMap::Map IPANxpNeo::manualControls(const ControlInfoMap &sensorContro
 	    defGain < minGain || defGain > maxGain)
 		return info;
 
+	info.emplace(&controls::ExposureTimeMode,
+		     ControlInfo(Span<const ControlValue>(kExposureTimeModes),
+				 kExposureTimeModes[0]));
+	info.emplace(&controls::AnalogueGainMode,
+		     ControlInfo(Span<const ControlValue>(kAnalogueGainModes),
+				 kAnalogueGainModes[0]));
 	info.emplace(&controls::ExposureTime, exposure->second);
 	info.emplace(&controls::AnalogueGain, ControlInfo(minGain, maxGain, defGain));
 	return info;
@@ -1648,7 +1701,9 @@ int IPANxpNeo::start()
 {
 	pendingControls_.clear();
 	context_.frameContext = {};
-	aeEnabled_ = true;
+	aecRunning_ = true;
+	exposureAuto_ = true;
+	gainAuto_ = true;
 
 	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard) {
 		uguzzi_configuration_t cfg{};
@@ -2010,36 +2065,78 @@ void IPANxpNeo::processStats(const uint32_t frame, const IPACameraContext contex
 			ControlList request = std::move(it->second);
 			it = pendingControls_.erase(it);
 			applyIspControls(channel, request);
-			bool requested = request.get(controls::AeEnable).value_or(aeEnabled_);
-			if (requested != aeEnabled_) {
+
+			/*
+			 * Resolve AE mode: AeEnable sets both axes; explicit
+			 * ExposureTimeMode / AnalogueGainMode take precedence
+			 * (per libcamera control_ids_core.yaml).
+			 */
+			bool reqExpAuto = exposureAuto_;
+			bool reqGainAuto = gainAuto_;
+			if (const auto aeEnable = request.get(controls::AeEnable)) {
+				reqExpAuto = *aeEnable;
+				reqGainAuto = *aeEnable;
+			}
+			if (manualSupported_) {
+				if (const auto expMode = request.get(controls::ExposureTimeMode)) {
+					if (*expMode == controls::ExposureTimeModeAuto ||
+					    *expMode == controls::ExposureTimeModeManual)
+						reqExpAuto = (*expMode == controls::ExposureTimeModeAuto);
+					else
+						LOG(NxpNeoUguzziIPA, Warning)
+							<< "Invalid ExposureTimeMode: " << *expMode;
+				}
+				if (const auto gainMode = request.get(controls::AnalogueGainMode)) {
+					if (*gainMode == controls::AnalogueGainModeAuto ||
+					    *gainMode == controls::AnalogueGainModeManual)
+						reqGainAuto = (*gainMode == controls::AnalogueGainModeAuto);
+					else
+						LOG(NxpNeoUguzziIPA, Warning)
+							<< "Invalid AnalogueGainMode: " << *gainMode;
+				}
+			}
+
+			/*
+			 * Keep uGuzzi AEC running (NORMAL) whenever at least one axis
+			 * is automatic (Auto mode or AGC mode); disable only in Full Manual.
+			 */
+			bool wantAecRunning = reqExpAuto || reqGainAuto;
+			if (wantAecRunning != aecRunning_) {
 				uguzzi_configuration_t cfg{};
 				cfg.channel_id = channel;
 				cfg.config_id = CMD_AEC_PROCESSING_MODE;
-				cfg.config_val = requested ? 0 : 2;
+				cfg.config_val = wantAecRunning ? 0 : 2;
 				int ret = uguzzi_config(&cfg);
 				mConfigChanged = true;
 				if (ret) {
 					LOG(NxpNeoUguzziIPA, Error)
-						<< "Failed to set AeEnable for frame "
+						<< "Failed to set AEC mode for frame "
 						<< frame << ": " << ret;
 					continue;
 				}
-				aeEnabled_ = requested;
+				aecRunning_ = wantAecRunning;
 			}
-			/* Values supplied while AE is enabled are not retained. */
-			if (!aeEnabled_ && manualSupported_) {
-				if (const auto exposure = request.get(controls::ExposureTime)) {
-					const ControlInfo &info = manualControlInfo_.at(&controls::ExposureTime);
-					manualExposureUs_ = std::clamp(*exposure,
-						info.min().get<int32_t>(), info.max().get<int32_t>());
+			exposureAuto_ = reqExpAuto;
+			gainAuto_ = reqGainAuto;
+
+			/* Values supplied while an axis is Auto are ignored and not retained. */
+			if (manualSupported_) {
+				if (!exposureAuto_) {
+					if (const auto exposure = request.get(controls::ExposureTime)) {
+						const ControlInfo &info = manualControlInfo_.at(&controls::ExposureTime);
+						manualExposureUs_ = std::clamp(*exposure,
+							info.min().get<int32_t>(), info.max().get<int32_t>());
+					}
 				}
-				if (const auto gain = request.get(controls::AnalogueGain)) {
-					if (std::isfinite(*gain)) {
-						const ControlInfo &info = manualControlInfo_.at(&controls::AnalogueGain);
-						manualGain_ = std::clamp(*gain,
-							info.min().get<float>(), info.max().get<float>());
-					} else {
-						LOG(NxpNeoUguzziIPA, Warning) << "Invalid AnalogueGain";
+				if (!gainAuto_) {
+					if (const auto gain = request.get(controls::AnalogueGain)) {
+						if (std::isfinite(*gain)) {
+							const ControlInfo &info = manualControlInfo_.at(&controls::AnalogueGain);
+							manualGain_ = std::clamp(*gain,
+								info.min().get<float>(), info.max().get<float>());
+						} else {
+							LOG(NxpNeoUguzziIPA, Warning) << "Invalid AnalogueGain";
+						}
 					}
 				}
 			}
@@ -2062,6 +2159,20 @@ void IPANxpNeo::processStats(const uint32_t frame, const IPACameraContext contex
 			     static_cast<float>(ispSettingsPkg_.uguzzi_metadata[channelRGB].aec_info[22]));
 		metadata.set(controls::ColourTemperature,
 			     sensorSettings_[channelRGB].wb.colour_temp);
+		if (manualSupported_) {
+			const uguzzi_exposure_t &expL =
+				sensorDataPkg_.channel[channelRGB].exp_gain[UGUZZI_WDR3_ENTRY_LONG];
+			metadata.set(controls::ExposureTimeMode,
+				     exposureAuto_ ? controls::ExposureTimeModeAuto
+						   : controls::ExposureTimeModeManual);
+			metadata.set(controls::AnalogueGainMode,
+				     gainAuto_ ? controls::AnalogueGainModeAuto
+					       : controls::AnalogueGainModeManual);
+			metadata.set(controls::ExposureTime,
+				     static_cast<int32_t>(expL.exposure));
+			metadata.set(controls::AnalogueGain,
+				     static_cast<float>(static_cast<double>(expL.again) / UQ16_1));
+		}
 		/* add more as needed */
 	}
 	/* Set processed flag for this context. */
