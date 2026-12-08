@@ -8,11 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <sstream>
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include <linux/nxp_neoisp.h>
@@ -179,6 +181,9 @@ private:
 	int getUguzziInitialSettings();
 	int getCamInfoFromDTP();
 	int getWbLocationFromDTP();
+	void loadManualWbTableFromDtp();
+	bool lookupManualWbGains(int32_t kelvin,
+				 imx9x_isp_obwb_wb_gains_cfg_t &gains) const;
 
 	void prepareUguzziSensorData(uint32_t frame, unsigned int channel);
 
@@ -296,8 +301,15 @@ private:
 	bool aecRunning_{ true };
 	bool exposureAuto_{ true };
 	bool gainAuto_{ true };
+	struct ManualWbRegion {
+		uint32_t minK;
+		uint32_t maxK;
+		imx9x_isp_obwb_wb_gains_cfg_t lo;
+		imx9x_isp_obwb_wb_gains_cfg_t hi;
+	};
 	bool awbEnabled_{ true };
 	int32_t manualColourTemperature_{ 0 }; /* uGuzzi: 0 means auto. */
+	std::vector<ManualWbRegion> manualWbRegions_;
 	int32_t flickerMode_{ controls::FlickerOff };
 	int32_t flickerPeriod_{ 0 };
 	std::map<uint32_t, ControlList> pendingControls_;
@@ -363,6 +375,8 @@ const std::array<ControlValue, 2> kAnalogueGainModes = {
 	ControlValue(static_cast<int32_t>(controls::AnalogueGainModeAuto)),
 	ControlValue(static_cast<int32_t>(controls::AnalogueGainModeManual)),
 };
+constexpr int32_t kMinManualColourTemp = 2000;
+constexpr int32_t kMaxManualColourTemp = 10000;
 /* List of controls handled by the NeoNxp IPA */
 const ControlInfoMap::Map nxpneoControls{
 	{ &controls::AeEnable, ControlInfo(false, true, true) },
@@ -372,7 +386,7 @@ const ControlInfoMap::Map nxpneoControls{
 	{ &controls::Sharpness, ControlInfo(0.0f, 2.0f, 1.0f) },
 	{ &controls::AwbEnable, ControlInfo(false, true, true) },
 	/* No fixed default colour temperature while AWB is enabled. */
-	{ &controls::ColourTemperature, ControlInfo(int32_t{ 1000 }, int32_t{ 20000 }) },
+	{ &controls::ColourTemperature, ControlInfo(kMinManualColourTemp, kMaxManualColourTemp) },
 	{ &controls::AeFlickerMode,
 	  ControlInfo(Span<const ControlValue>(kFlickerModes), kFlickerModes[0]) },
 	{ &controls::AeFlickerPeriod,
@@ -622,6 +636,8 @@ int IPANxpNeo::getDTPConfig()
 	}
 	LOG(NxpNeoUguzziIPA, Debug)
 		<< "Successful WB gains location configuration!";
+
+	loadManualWbTableFromDtp();
 
 	return 0;
 }
@@ -1174,6 +1190,266 @@ void IPANxpNeo::updateAwbStatType(unsigned int channel)
 	}
 }
 
+namespace {
+
+constexpr uint32_t kDtpParamColorTemp = 204;
+constexpr uint32_t kDtpGroupIsp = 10;
+constexpr uint32_t kDtpSubObwbWbGainsHdr = 114;
+constexpr uint32_t kDtpGroup3a = 1;
+constexpr uint32_t kDtpSubAwbMms2 = 100;
+constexpr uint32_t kAwbMms2AlgoVersion = 6;
+constexpr uint32_t kAwbMms2ItemSize = 17308;
+constexpr size_t kAwbMms2MaxRefs = 50;
+
+uint32_t readLe32(const uint8_t *p)
+{
+	uint32_t v = 0;
+	std::memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+uint16_t readLe16(const uint8_t *p)
+{
+	uint16_t v = 0;
+	std::memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+imx9x_isp_obwb_wb_gains_cfg_t normalizeWbGains(double r, double gr, double gb, double b)
+{
+	r = std::max(r, 1.0);
+	gr = std::max(gr, 1.0);
+	gb = std::max(gb, 1.0);
+	b = std::max(b, 1.0);
+	double minG = std::min({ r, gr, gb, b });
+	double scale = (minG < 256.0) ? (256.0 / minG) : 1.0;
+
+	auto clampU16 = [](double v) -> uint16_t {
+		return static_cast<uint16_t>(
+			std::clamp(std::lround(v), 256L, 65535L));
+	};
+
+	imx9x_isp_obwb_wb_gains_cfg_t out{};
+	out.r = clampU16(r * scale);
+	out.gr = clampU16(gr * scale);
+	out.gb = clampU16(gb * scale);
+	out.b = clampU16(b * scale);
+	return out;
+}
+
+} /* namespace */
+
+void IPANxpNeo::loadManualWbTableFromDtp()
+{
+	manualWbRegions_.clear();
+
+	const uint8_t *base = static_cast<const uint8_t *>(dtp_.data());
+	const size_t totalBuf = dtp_.size();
+	if (!base || totalBuf < 24 || std::memcmp(base, "_DTP", 4) != 0)
+		return;
+
+	const uint32_t totalSize = readLe32(base + 8);
+	const uint32_t numAlgs = readLe32(base + 12);
+	const uint32_t firstAlgOff = readLe32(base + 16);
+	if (totalSize > totalBuf || firstAlgOff > totalSize)
+		return;
+
+	std::vector<ManualWbRegion> obwbRegions;
+	std::vector<std::pair<uint32_t, imx9x_isp_obwb_wb_gains_cfg_t>> awbKnots;
+
+	size_t pos = firstAlgOff;
+	for (uint32_t i = 0; i < numAlgs; ++i) {
+		if (pos + 60 > totalSize || std::memcmp(base + pos, "_ALG", 4) != 0)
+			break;
+
+		const uint8_t *alg = base + pos;
+		const uint32_t algSize = readLe32(alg + 8);
+		if (algSize < 60 || pos + algSize > totalSize)
+			break;
+
+		const uint32_t grp = readLe32(alg + 12);
+		const uint32_t sub = readLe32(alg + 16);
+		const uint32_t algoVer = readLe32(alg + 20);
+		const uint32_t numParams = readLe32(alg + 24);
+		const uint32_t offParams = readLe32(alg + 28);
+		const uint32_t numRegions = readLe32(alg + 32);
+		const uint32_t offRegions = readLe32(alg + 36);
+		const uint32_t numRanges = readLe32(alg + 40);
+		const uint32_t offRanges = readLe32(alg + 44);
+		const uint32_t itemSize = readLe32(alg + 48);
+		const uint32_t numItems = readLe32(alg + 52);
+		const uint32_t offItems = readLe32(alg + 56);
+
+		/*
+		 * Priority 1: public standard OBWB_WB_GAINS_HDR (grp=10, sub=114)
+		 * with 1D COLOR_TEMP (204) regions authored in Tuning Tool.
+		 */
+		if (grp == kDtpGroupIsp && sub == kDtpSubObwbWbGainsHdr &&
+		    itemSize == sizeof(imx9x_isp_obwb_wb_gains_cfg_t) &&
+		    numParams >= 1 && numRegions >= 1 && numItems >= 1 &&
+		    static_cast<uint64_t>(offParams) + numParams * 4ULL <= algSize &&
+		    static_cast<uint64_t>(offRegions) + numRegions * 56ULL <= algSize &&
+		    static_cast<uint64_t>(offRanges) + numRanges * 12ULL <= algSize &&
+		    static_cast<uint64_t>(offItems) + numItems * static_cast<uint64_t>(itemSize) <= algSize) {
+			int32_t ctParamIdx = -1;
+			for (uint32_t p = 0; p < numParams; ++p) {
+				if (readLe32(alg + offParams + p * 4) == kDtpParamColorTemp) {
+					ctParamIdx = static_cast<int32_t>(p);
+					break;
+				}
+			}
+
+			if (ctParamIdx >= 0) {
+				const uint32_t ctIdx = static_cast<uint32_t>(ctParamIdx);
+				for (uint32_t r = 0; r < numRegions; ++r) {
+					const uint8_t *rd = alg + offRegions + r * 56;
+					const uint32_t interp0 = readLe32(rd + 0);
+					const uint32_t interp1 = readLe32(rd + 4);
+					const uint32_t idx0 = readLe32(rd + 24);
+					const uint32_t idx1 = readLe32(rd + 28);
+					const uint32_t nStatic = readLe32(rd + 40);
+					const uint32_t nDyn = readLe32(rd + 48);
+					const uint32_t firstDyn = readLe32(rd + 52);
+
+					if (nStatic != 0 || nDyn != 1 ||
+					    interp0 != ctIdx || interp1 != ctIdx ||
+					    firstDyn >= numRanges ||
+					    idx0 >= numItems || idx1 >= numItems)
+						continue;
+
+					const uint8_t *rng = alg + offRanges + firstDyn * 12;
+					if (readLe32(rng + 0) != ctIdx)
+						continue;
+
+					const uint32_t minK = readLe32(rng + 4);
+					const uint32_t maxK = readLe32(rng + 8);
+					const uint8_t *p0 = alg + offItems + idx0 * itemSize;
+					const uint8_t *p1 = alg + offItems + idx1 * itemSize;
+
+					ManualWbRegion reg{};
+					reg.minK = minK;
+					reg.maxK = maxK;
+					reg.lo = { readLe16(p0 + 0), readLe16(p0 + 2),
+						   readLe16(p0 + 4), readLe16(p0 + 6) };
+					reg.hi = { readLe16(p1 + 0), readLe16(p1 + 2),
+						   readLe16(p1 + 4), readLe16(p1 + 6) };
+					obwbRegions.push_back(reg);
+				}
+			}
+		}
+
+		/*
+		 * Priority 2 fallback: calibrated primary illuminant locus inside
+		 * AWB MMS2 tuning (grp=1, sub=100, ver=6, item_size=17308).
+		 */
+		if (grp == kDtpGroup3a && sub == kDtpSubAwbMms2 &&
+		    algoVer == kAwbMms2AlgoVersion &&
+		    itemSize == kAwbMms2ItemSize && numItems >= 1 &&
+		    static_cast<uint64_t>(offItems) + itemSize <= algSize) {
+			const uint8_t *item = alg + offItems;
+			const uint32_t nK = readLe32(item + 4);
+			const uint32_t nG = readLe32(item + 1860);
+			if (nK >= 2 && nK <= kAwbMms2MaxRefs && nK == nG) {
+				uint32_t prevK = UINT32_MAX;
+				for (uint32_t k = 0; k < nK; ++k) {
+					const uint32_t kelvin = readLe32(item + 8 + k * 4);
+					if (kelvin == 0)
+						break;
+					/* Stop before trailing off-locus fluorescent point. */
+					if (k > 0 && kelvin >= prevK)
+						break;
+					prevK = kelvin;
+
+					const uint32_t rGain = readLe32(item + 1864 + k * 8);
+					const uint32_t bGain = readLe32(item + 1868 + k * 8);
+					awbKnots.emplace_back(
+						kelvin,
+						normalizeWbGains(rGain, 256.0, 256.0, bGain));
+				}
+			}
+		}
+
+		pos += algSize;
+	}
+
+	if (!obwbRegions.empty()) {
+		std::sort(obwbRegions.begin(), obwbRegions.end(),
+			  [](const ManualWbRegion &a, const ManualWbRegion &b) {
+				  return a.minK < b.minK;
+			  });
+		manualWbRegions_ = std::move(obwbRegions);
+		LOG(NxpNeoUguzziIPA, Info)
+			<< "Loaded " << manualWbRegions_.size()
+			<< " manual WB regions from DTP OBWB_WB_GAINS_HDR";
+		return;
+	}
+
+	if (awbKnots.size() >= 2) {
+		std::sort(awbKnots.begin(), awbKnots.end(),
+			  [](const auto &a, const auto &b) {
+				  return a.first < b.first;
+			  });
+		if (awbKnots.front().first > 0) {
+			manualWbRegions_.push_back({ 0, awbKnots.front().first - 1,
+						     awbKnots.front().second,
+						     awbKnots.front().second });
+		}
+		for (size_t i = 0; i + 1 < awbKnots.size(); ++i) {
+			manualWbRegions_.push_back({ awbKnots[i].first,
+						     awbKnots[i + 1].first - 1,
+						     awbKnots[i].second,
+						     awbKnots[i + 1].second });
+		}
+		manualWbRegions_.push_back({ awbKnots.back().first, UINT32_MAX,
+					     awbKnots.back().second,
+					     awbKnots.back().second });
+		LOG(NxpNeoUguzziIPA, Info)
+			<< "Loaded " << awbKnots.size()
+			<< " manual WB calibration points ("
+			<< awbKnots.front().first << ".." << awbKnots.back().first
+			<< " K) from DTP AWB tuning fallback";
+	} else {
+		LOG(NxpNeoUguzziIPA, Debug)
+			<< "No manual WB colour temperature table found in DTP";
+	}
+}
+
+bool IPANxpNeo::lookupManualWbGains(int32_t kelvin,
+				    imx9x_isp_obwb_wb_gains_cfg_t &gains) const
+{
+	if (manualWbRegions_.empty() || kelvin <= 0)
+		return false;
+
+	const uint32_t ct = static_cast<uint32_t>(kelvin);
+	for (const auto &reg : manualWbRegions_) {
+		if (ct < reg.minK || ct > reg.maxK)
+			continue;
+
+		if (reg.minK >= reg.maxK) {
+			gains = reg.lo;
+			return true;
+		}
+
+		const double t = static_cast<double>(ct - reg.minK) /
+				 static_cast<double>(reg.maxK - reg.minK);
+		auto blend = [t](uint16_t a, uint16_t b) -> double {
+			return static_cast<double>(a) * (1.0 - t) +
+			       static_cast<double>(b) * t;
+		};
+		gains = normalizeWbGains(blend(reg.lo.r, reg.hi.r),
+					 blend(reg.lo.gr, reg.hi.gr),
+					 blend(reg.lo.gb, reg.hi.gb),
+					 blend(reg.lo.b, reg.hi.b));
+		return true;
+	}
+
+	/* Clamp defensively if authored regions have gaps at the ends. */
+	gains = (ct < manualWbRegions_.front().minK)
+			? manualWbRegions_.front().lo
+			: manualWbRegions_.back().hi;
+	return true;
+}
+
 int IPANxpNeo::processUguzzi(unsigned int channel)
 {
 	vpipe_settings_hw_t invalidIspSettings;
@@ -1212,6 +1488,26 @@ int IPANxpNeo::processUguzzi(unsigned int channel)
 		return err;
 
 	updateAwbStatType(channel);
+
+	auto rgbIt = uguzziChannelMap_.find(IPACameraContext::Rgb);
+	if (rgbIt != uguzziChannelMap_.end() && channel == rgbIt->second &&
+	    !awbEnabled_ && manualColourTemperature_ > 0) {
+		imx9x_isp_obwb_wb_gains_cfg_t gains{};
+		if (lookupManualWbGains(manualColourTemperature_, gains)) {
+			if (wbLocation_[channel] == UGUZZI_CAM_INFO_WB_LOCATION_ISP) {
+				imx9x_isp_cfg_prms_t &ispCfg =
+					ispSettings_[channel].isp_cfg_params[0];
+				ispCfg.obwb_wb_gains_hdr = gains;
+				ispCfg.update[OBWB_WB_GAINS_HDR_CFG] = 1;
+			} else if (wbLocation_[channel] == UGUZZI_CAM_INFO_WB_LOCATION_SENSOR) {
+				sensorSettings_[channel].wb.wb_gains.red = gains.r;
+				sensorSettings_[channel].wb.wb_gains.green =
+					static_cast<uint16_t>((static_cast<uint32_t>(gains.gr) +
+							       static_cast<uint32_t>(gains.gb)) / 2U);
+				sensorSettings_[channel].wb.wb_gains.blue = gains.b;
+			}
+		}
+	}
 
 	return err;
 }
@@ -1352,19 +1648,24 @@ void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &reques
 	if (auto requested = request.get(controls::ColourTemperature)) {
 		if (awb) {
 			LOG(NxpNeoUguzziIPA, Debug) << "Ignoring ColourTemperature with AWB enabled";
-		} else if (*requested < 1000 || *requested > 20000) {
-			LOG(NxpNeoUguzziIPA, Warning) << "ColourTemperature must be 1000..20000 K";
+		} else if (*requested < kMinManualColourTemp || *requested > kMaxManualColourTemp) {
+			LOG(NxpNeoUguzziIPA, Warning)
+				<< "ColourTemperature must be " << kMinManualColourTemp
+				<< ".." << kMaxManualColourTemp << " K";
 		} else {
 			temperature = *requested;
 		}
 	}
 	if (awb != awbEnabled_ || temperature != manualColourTemperature_) {
 		/*
-		 * LOCK freezes the last auto result. A manual temperature needs the
-		 * algorithm in NORMAL to derive WB gains from that fixed temperature.
-		 * CMD_MANUAL_COLOR_TEMP overrides scene temperature estimation.
+		 * libuguzzi.so only applies CMD_MANUAL_COLOR_TEMP to DTP
+		 * d_params.color_temp when CMD_AWB_PROCESSING_MODE != 0
+		 * (LOCK or DISABLE). Keep AWB in LOCK (1) whenever AwbEnable
+		 * is false; WB gains for manual colour temperature are looked
+		 * up from DTP (OBWB_WB_GAINS_HDR, fallback AWB calibration)
+		 * in processUguzzi().
 		 */
-		int32_t processing = (awb || temperature) ? 0 : 1;
+		int32_t processing = awb ? 0 : 1;
 		if (configureControl(channel, CMD_MANUAL_COLOR_TEMP, temperature) &&
 		    configureControl(channel, CMD_AWB_PROCESSING_MODE, processing)) {
 			awbEnabled_ = awb;
@@ -1373,7 +1674,7 @@ void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &reques
 			/* Best-effort restore; uGuzzi offers no atomic config batch. */
 			configureControl(channel, CMD_MANUAL_COLOR_TEMP, manualColourTemperature_);
 			configureControl(channel, CMD_AWB_PROCESSING_MODE,
-					 (awbEnabled_ || manualColourTemperature_) ? 0 : 1);
+					 awbEnabled_ ? 0 : 1);
 		}
 	}
 
@@ -2153,7 +2454,9 @@ void IPANxpNeo::processStats(const uint32_t frame, const IPACameraContext contex
 		metadata.set(controls::Lux,
 			     static_cast<float>(ispSettingsPkg_.uguzzi_metadata[channelRGB].aec_info[22]));
 		metadata.set(controls::ColourTemperature,
-			     sensorSettings_[channelRGB].wb.colour_temp);
+			     (!awbEnabled_ && manualColourTemperature_ > 0)
+				     ? manualColourTemperature_
+				     : static_cast<int32_t>(sensorSettings_[channelRGB].wb.colour_temp));
 		if (manualSupported_) {
 			const uguzzi_exposure_t &expL =
 				sensorDataPkg_.channel[channelRGB].exp_gain[UGUZZI_WDR3_ENTRY_LONG];
