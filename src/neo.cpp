@@ -316,6 +316,10 @@ private:
 	bool manualSupported_{ false };
 	int32_t manualExposureUs_{ 1 };
 	double manualGain_{ 1.0 };
+	int32_t autoExposureMinUs_{ 1 };
+	int32_t autoExposureMaxUs_{ 1 };
+	double autoGainMin_{ 1.0 };
+	double autoGainMax_{ 1.0 };
 	ControlInfoMap::Map manualControlInfo_;
 	ControlInfoMap::Map manualControls(const ControlInfoMap &sensorControls);
 
@@ -399,18 +403,9 @@ const ControlInfoMap::Map nxpneoControls{
  * add them to nxpneoControls until applyIspControls() implements them: a
  * listed control is shown to applications as available.
  *
- * { &controls::technexion::AutoExposureTimeLowerLimit, ControlInfo(min, max) },
- * { &controls::technexion::AutoExposureTimeUpperLimit, ControlInfo(min, max) },
- *	Exposure time limits for AE, in us. No uGuzzi command exists for an
- *	exposure min/max yet (uguzzi_config_cmd.h). Range from the sensor
- *	exposure limits.
  * { &controls::technexion::AutoTargetBrightness, ControlInfo(0, max, 0) },
  *	AE target level. Would map to CMD_MANUAL_Y_LEVEL (0 = tuned target);
  *	the scale of the value is not documented in uguzzi_config_cmd.h.
- * { &controls::technexion::AutoGainLowerLimit, ControlInfo(min, max) },
- * { &controls::technexion::AutoGainUpperLimit, ControlInfo(min, max) },
- *	Analogue gain limits for AE, linear like AnalogueGain. No uGuzzi
- *	command exists yet. Range from the sensor gain table.
  *
  * Core controls that libcamerasrc now exposes but this IPA does not list:
  * - controls::HdrMode: needs a TEVR HDR sensor mode and profile.
@@ -1614,10 +1609,6 @@ void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &reques
 	/*
 	 * TODO: TechNexion vendor controls, see the note after nxpneoControls.
 	 * - technexion::AutoTargetBrightness -> CMD_MANUAL_Y_LEVEL
-	 * - technexion::AutoExposureTimeLowerLimit / UpperLimit -> needs a new
-	 *   uGuzzi command (none for exposure min/max today)
-	 * - technexion::AutoGainLowerLimit / UpperLimit -> needs a new uGuzzi
-	 *   command (none for gain min/max today)
 	 * - HdrMode, LensShadingCorrectionEnable: see the same note
 	 */
 	struct ImageControl {
@@ -1745,47 +1736,72 @@ void IPANxpNeo::setControls(uint32_t frame)
 		exposures.push_back(exposure);
 		gains.push_back(gain);
 	}
-	// if (manualSupported_ && !aeEnabled_) {
-	// 	exposures[0] = manualExposureUs_ * 1.0us;
-	// 	gains[0] = manualGain_;
-	// }
-	// if (manualSupported_ || aeEnabled_ ||
+
 	if (manualSupported_) {
 		if (!exposureAuto_ && !gainAuto_) {
-			/* Mode 1: Full Manual (manual exposure + manual gain) */
+			/* ExposureTimeModeManual + AnalogueGainModeManual */
 			exposures[0] = manualExposureUs_ * 1.0us;
 			gains[0] = manualGain_;
 		} else if (!exposureAuto_ && gainAuto_) {
 			/*
-			 * Mode 2: AGC (manual exposure + auto gain).
+			 * ExposureTimeModeManual + AnalogueGainModeAuto:
 			 * Re-distribute uGuzzi total exposure target onto analogue gain
-			 * while holding exposure time fixed at manualExposureUs_.
+			 * within the active auto gain range while holding exposure time
+			 * fixed at manualExposureUs_.
 			 */
-			const double targetTotalExpUs = (exposures[0] / 1.0us) * gains[0];
+			const double targetTotalExpUs =
+				static_cast<double>(exposures[0] / 1.0us) * gains[0];
 			const double fixedExpUs = static_cast<double>(std::max(manualExposureUs_, 1));
-			const ControlInfo &gainInfo = manualControlInfo_.at(&controls::AnalogueGain);
 			exposures[0] = manualExposureUs_ * 1.0us;
 			gains[0] = std::clamp(targetTotalExpUs / fixedExpUs,
-					      static_cast<double>(gainInfo.min().get<float>()),
-					      static_cast<double>(gainInfo.max().get<float>()));
+					      autoGainMin_, autoGainMax_);
 		} else if (exposureAuto_ && !gainAuto_) {
 			/*
-			 * Auto exposure + manual gain: re-distribute uGuzzi total
-			 * exposure target onto exposure time while holding gain fixed.
+			 * ExposureTimeModeAuto + AnalogueGainModeManual:
+			 * Re-distribute uGuzzi total exposure target onto exposure time
+			 * within the active auto exposure range while holding gain fixed.
 			 */
-			const double targetTotalExpUs = (exposures[0] / 1.0us) * gains[0];
+			const double targetTotalExpUs =
+				static_cast<double>(exposures[0] / 1.0us) * gains[0];
 			const double fixedGain = std::max(manualGain_, 1.0);
-			const ControlInfo &expInfo = manualControlInfo_.at(&controls::ExposureTime);
 			const double autoExpClamped = std::clamp(
 				targetTotalExpUs / fixedGain,
-				static_cast<double>(expInfo.min().get<int32_t>()),
-				static_cast<double>(expInfo.max().get<int32_t>()));
+				static_cast<double>(autoExposureMinUs_),
+				static_cast<double>(autoExposureMaxUs_));
 			const int32_t autoExpUs = static_cast<int32_t>(std::lround(autoExpClamped));
 			exposures[0] = autoExpUs * 1.0us;
 			gains[0] = manualGain_;
+		} else {
+			/*
+			 * ExposureTimeModeAuto + AnalogueGainModeAuto:
+			 * Keep uGuzzi output untouched when within both user AE
+			 * exposure and gain ranges; when either axis hits its min/max,
+			 * re-distribute the total exposure target onto the other axis
+			 * to preserve target brightness without AE hunting.
+			 */
+			const double ugExpUs =
+				std::max(static_cast<double>(exposures[0] / 1.0us), 1.0);
+			const double ugGain = std::max(gains[0], 1.0);
+			const double targetTotalExpUs = ugExpUs * ugGain;
+			const double minExp = static_cast<double>(autoExposureMinUs_);
+			const double maxExp = static_cast<double>(autoExposureMaxUs_);
+
+			double outExpUs = std::clamp(ugExpUs, minExp, maxExp);
+			double desiredGain = (outExpUs != ugExpUs)
+				? (targetTotalExpUs / outExpUs)
+				: ugGain;
+			double outGain = std::clamp(desiredGain, autoGainMin_, autoGainMax_);
+			if (outGain != desiredGain) {
+				outExpUs = std::clamp(targetTotalExpUs / outGain,
+						      minExp, maxExp);
+			}
+			if (outExpUs != ugExpUs || outGain != ugGain) {
+				exposures[0] = std::lround(outExpUs) * 1.0us;
+				gains[0] = outGain;
+			}
 		}
-		/* Mode 3: Full Auto (exposureAuto_ && gainAuto_) uses uGuzzi output directly. */
 	}
+
 	if (manualSupported_ || aecRunning_ ||
 	    context_.configuration.pipelineMode != IPAPipelineMode::Standard) {
 		camHelper_->controlListSetAGC(&ctrls, Span<Duration>(exposures),
@@ -1894,8 +1910,18 @@ ControlInfoMap::Map IPANxpNeo::manualControls(const ControlInfoMap &sensorContro
 	info.emplace(&controls::AnalogueGainMode,
 		     ControlInfo(Span<const ControlValue>(kAnalogueGainModes),
 				 kAnalogueGainModes[0]));
+	const int32_t minExpUs = exposure->second.min().get<int32_t>();
+	const int32_t maxExpUs = exposure->second.max().get<int32_t>();
 	info.emplace(&controls::ExposureTime, exposure->second);
 	info.emplace(&controls::AnalogueGain, ControlInfo(minGain, maxGain, defGain));
+	info.emplace(&controls::technexion::AutoExposureTimeLowerLimit,
+		     ControlInfo(minExpUs, maxExpUs, minExpUs));
+	info.emplace(&controls::technexion::AutoExposureTimeUpperLimit,
+		     ControlInfo(minExpUs, maxExpUs, maxExpUs));
+	info.emplace(&controls::technexion::AutoGainLowerLimit,
+		     ControlInfo(minGain, maxGain, minGain));
+	info.emplace(&controls::technexion::AutoGainUpperLimit,
+		     ControlInfo(minGain, maxGain, maxGain));
 	return info;
 }
 
@@ -2005,6 +2031,15 @@ int IPANxpNeo::start()
 	aecRunning_ = true;
 	exposureAuto_ = true;
 	gainAuto_ = true;
+
+	if (manualSupported_) {
+		const ControlInfo &expInfo = manualControlInfo_.at(&controls::ExposureTime);
+		const ControlInfo &gainInfo = manualControlInfo_.at(&controls::AnalogueGain);
+		autoExposureMinUs_ = expInfo.min().get<int32_t>();
+		autoExposureMaxUs_ = expInfo.max().get<int32_t>();
+		autoGainMin_ = gainInfo.min().get<float>();
+		autoGainMax_ = gainInfo.max().get<float>();
+	}
 
 	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard) {
 		uguzzi_configuration_t cfg{};
@@ -2193,6 +2228,7 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 
 	ControlInfoMap::Map ctrlMap;
 	manualControlInfo_.clear();
+
 	if (ipaConfig.mode == IPAPipelineMode::Standard) {
 		ctrlMap = nxpneoControls;
 		manualControlInfo_ = manualControls(sensorControls_);
@@ -2201,6 +2237,15 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 		ctrlMap.insert(manualControlInfo_.begin(), manualControlInfo_.end());
 	}
 	manualSupported_ = !manualControlInfo_.empty();
+
+	if (manualSupported_) {
+		const ControlInfo &expInfo = manualControlInfo_.at(&controls::ExposureTime);
+		const ControlInfo &gainInfo = manualControlInfo_.at(&controls::AnalogueGain);
+		autoExposureMinUs_ = expInfo.min().get<int32_t>();
+		autoExposureMaxUs_ = expInfo.max().get<int32_t>();
+		autoGainMin_ = gainInfo.min().get<float>();
+		autoGainMax_ = gainInfo.max().get<float>();
+	}
 	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
 	pendingControls_.clear();
 
@@ -2398,8 +2443,8 @@ void IPANxpNeo::processStats(const uint32_t frame, const IPACameraContext contex
 			}
 
 			/*
-			 * Keep uGuzzi AEC running (NORMAL) whenever at least one axis
-			 * is automatic (Auto mode or AGC mode); disable only in Full Manual.
+			 * Keep uGuzzi AEGC running (NORMAL) whenever ExposureTimeMode
+			 * or AnalogueGainMode is Auto; disable only when both are Manual.
 			 */
 			bool wantAecRunning = reqExpAuto || reqGainAuto;
 			if (wantAecRunning != aecRunning_) {
@@ -2419,6 +2464,65 @@ void IPANxpNeo::processStats(const uint32_t frame, const IPACameraContext contex
 			}
 			exposureAuto_ = reqExpAuto;
 			gainAuto_ = reqGainAuto;
+
+			/* Resolve AE exposure time range limits (applied while exposureAuto_). */
+			if (manualSupported_) {
+				const auto reqMinExp =
+					request.get(controls::technexion::AutoExposureTimeLowerLimit);
+				const auto reqMaxExp =
+					request.get(controls::technexion::AutoExposureTimeUpperLimit);
+				if (reqMinExp || reqMaxExp) {
+					const ControlInfo &expInfo =
+						manualControlInfo_.at(&controls::ExposureTime);
+					const int32_t hwMin = expInfo.min().get<int32_t>();
+					const int32_t hwMax = expInfo.max().get<int32_t>();
+					const int32_t newMin = reqMinExp
+						? std::clamp(*reqMinExp, hwMin, hwMax)
+						: autoExposureMinUs_;
+					const int32_t newMax = reqMaxExp
+						? std::clamp(*reqMaxExp, hwMin, hwMax)
+						: autoExposureMaxUs_;
+					if (newMin <= newMax) {
+						autoExposureMinUs_ = newMin;
+						autoExposureMaxUs_ = newMax;
+					} else {
+						LOG(NxpNeoUguzziIPA, Warning)
+							<< "Ignoring invalid AE exposure range ["
+							<< newMin << ".." << newMax << "] us";
+					}
+				}
+
+				const auto reqMinGain =
+					request.get(controls::technexion::AutoGainLowerLimit);
+				const auto reqMaxGain =
+					request.get(controls::technexion::AutoGainUpperLimit);
+				if (reqMinGain || reqMaxGain) {
+					if ((reqMinGain && !std::isfinite(*reqMinGain)) ||
+					    (reqMaxGain && !std::isfinite(*reqMaxGain))) {
+						LOG(NxpNeoUguzziIPA, Warning)
+							<< "Ignoring non-finite AE gain range limit";
+					} else {
+						const ControlInfo &gainInfo =
+							manualControlInfo_.at(&controls::AnalogueGain);
+						const double hwMin = gainInfo.min().get<float>();
+						const double hwMax = gainInfo.max().get<float>();
+						const double newMin = reqMinGain
+							? std::clamp(static_cast<double>(*reqMinGain), hwMin, hwMax)
+							: autoGainMin_;
+						const double newMax = reqMaxGain
+							? std::clamp(static_cast<double>(*reqMaxGain), hwMin, hwMax)
+							: autoGainMax_;
+						if (newMin <= newMax) {
+							autoGainMin_ = newMin;
+							autoGainMax_ = newMax;
+						} else {
+							LOG(NxpNeoUguzziIPA, Warning)
+								<< "Ignoring invalid AE gain range ["
+								<< newMin << ".." << newMax << "] x";
+						}
+					}
+				}
+			}
 
 			/* Values supplied while an axis is Auto are ignored and not retained. */
 			if (manualSupported_) {
