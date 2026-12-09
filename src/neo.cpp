@@ -214,6 +214,7 @@ private:
 
 	bool configureControl(unsigned int channel, uguzzi_cfg_cmd_t command,
 			      int32_t value);
+	bool applyAutoTargetBrightness(unsigned int channel, int32_t target);
 	int resetIspControls(unsigned int channel);
 	void applyIspControls(unsigned int channel, const ControlList &request);
 
@@ -412,6 +413,9 @@ constexpr ImageControl imageControls[] = {
 	  0.0f, 100.0f, 0.0f, 1.0f, 0.0f, 1, 10 },
 };
 
+constexpr uint32_t kDtpAutoTargetBrightnessBit = 1U << std::size(imageControls);
+constexpr int32_t kMaxAutoTargetBrightness = 255;
+
 bool imageControlAvailable(unsigned int index, uint32_t dtpMask)
 {
 	return imageControls[index].dtpGroup == 0 || (dtpMask & (1U << index));
@@ -432,6 +436,11 @@ void addImageControls(ControlInfoMap::Map &controlMap, uint32_t dtpMask)
 		controlMap.emplace(control.id,
 				   ControlInfo(control.min, control.max, control.initial));
 	}
+	if (dtpMask & kDtpAutoTargetBrightnessBit) {
+		controlMap.emplace(&controls::technexion::AutoTargetBrightness,
+				   ControlInfo(int32_t{ 0 }, kMaxAutoTargetBrightness,
+					       int32_t{ 0 }));
+ 	}
 }
 
 /* Non-image controls handled by the NeoNxp IPA. */
@@ -451,10 +460,6 @@ const ControlInfoMap::Map nxpneoControls{
  * The names are defined in libcamera, but no behaviour exists yet. Do not
  * add them to nxpneoControls until applyIspControls() implements them: a
  * listed control is shown to applications as available.
- *
- * { &controls::technexion::AutoTargetBrightness, ControlInfo(0, max, 0) },
- *	AE target level. Would map to CMD_MANUAL_Y_LEVEL (0 = tuned target);
- *	the scale of the value is not documented in uguzzi_config_cmd.h.
  *
  * Core controls that libcamerasrc now exposes but this IPA does not list:
  * - controls::HdrMode: needs a TEVR HDR sensor mode and profile.
@@ -1315,13 +1320,15 @@ uint32_t findDtpImageControls(DTP &dtp)
 
 		const uint32_t group = readLe32(alg + 12);
 		const uint32_t subtype = readLe32(alg + 16);
-		for (unsigned int j = 0; j < std::size(imageControls); ++j) {
-			const auto &control = imageControls[j];
-			if (control.dtpGroup == 0 || group != control.dtpGroup ||
-			    subtype != control.dtpSubtype)
-				continue;
-			for (uint32_t p = 0; p < numParams; ++p) {
-				if (readLe32(alg + params + p * sizeof(uint32_t)) == control.command)
+		for (uint32_t p = 0; p < numParams; ++p) {
+			const uint32_t param = readLe32(alg + params + p * sizeof(uint32_t));
+			if (group == kDtpGroup3a && subtype == 0 &&
+			    param == CMD_CUSTOM_STAT_PARAM_0)
+				mask |= kDtpAutoTargetBrightnessBit;
+			for (unsigned int j = 0; j < std::size(imageControls); ++j) {
+				if (imageControls[j].dtpGroup == group &&
+				    imageControls[j].dtpSubtype == subtype &&
+				    imageControls[j].command == param)
 					mask |= 1U << j;
 			}
 		}
@@ -1698,6 +1705,14 @@ bool IPANxpNeo::configureControl(unsigned int channel, uguzzi_cfg_cmd_t command,
 	return !ret;
 }
 
+bool IPANxpNeo::applyAutoTargetBrightness(unsigned int channel, int32_t target)
+{
+	const int32_t clamped = std::clamp(target, int32_t{ 0 }, kMaxAutoTargetBrightness);
+	/* AE CALC reads static param 400 on reconfiguration via CMD_ALGO_RECONFIG. */
+	return configureControl(channel, CMD_CUSTOM_STAT_PARAM_0, clamped) &&
+	       configureControl(channel, CMD_ALGO_RECONFIG, 1);
+}
+
 int IPANxpNeo::resetIspControls(unsigned int channel)
 {
 	if (!configureControl(channel, CMD_MANUAL_COLOR_TEMP, 0) ||
@@ -1720,16 +1735,21 @@ int IPANxpNeo::resetIspControls(unsigned int channel)
 		    control.dtpGroup != 0)
 			return -EINVAL;
 	}
+
+	if ((dtpImageControlMask_ & kDtpAutoTargetBrightnessBit) &&
+	    !applyAutoTargetBrightness(channel, 0))
+		return -EINVAL;
+
 	return 0;
 }
 
 void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &request)
 {
-	/*
-	 * TODO: TechNexion vendor controls, see the note after nxpneoControls.
-	 * - technexion::AutoTargetBrightness -> CMD_MANUAL_Y_LEVEL
-	 * - HdrMode, LensShadingCorrectionEnable: see the same note
-	 */
+	if (dtpImageControlMask_ & kDtpAutoTargetBrightnessBit) {
+		if (auto target = request.get(controls::technexion::AutoTargetBrightness))
+			applyAutoTargetBrightness(channel, *target);
+	}
+
 	for (unsigned int i = 0; i < std::size(imageControls); ++i) {
 		if (!imageControlAvailable(i, dtpImageControlMask_))
 			continue;
