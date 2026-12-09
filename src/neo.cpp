@@ -172,6 +172,7 @@ private:
 		const std::map<IPAStreamType, IPAStream> &streamConfig);
 	void setSessionConfiguration(const IPAConfigInfo &ipaConfig);
 	int verifySensorToInit();
+	int loadDtpSource(const std::string &source);
 	int getDTPConfig();
 	int setUguzziInitialConfig();
 	int setUguzziStreamConfig(
@@ -253,6 +254,7 @@ private:
 	 */
 	bool enabled_{ false };
 	DTP dtp_;
+	uint32_t dtpImageControlMask_ = 0;
 
 	const uguzzi_cam_info_dtp_t *camInfoDtp_[UGUZZI_CAMERA_CNT];
 	/* Where to apply the WB gains for each camera */
@@ -381,13 +383,60 @@ const std::array<ControlValue, 2> kAnalogueGainModes = {
 };
 constexpr int32_t kMinManualColourTemp = 2000;
 constexpr int32_t kMaxManualColourTemp = 10000;
-/* List of controls handled by the NeoNxp IPA */
+
+struct ImageControl {
+	const Control<float> *id;
+	uguzzi_cfg_cmd_t command;
+	float min;
+	float max;
+	float initial;
+	float scale;
+	float offset;
+	uint32_t dtpGroup = 0;
+	uint32_t dtpSubtype = 0;
+};
+
+/* A nonzero DTP group requires a matching axis in the TEVR tuning. */
+constexpr ImageControl imageControls[] = {
+	{ &controls::Brightness, CMD_BRIGHTNESS, -1.0f, 1.0f, 0.0f, 50.0f, 1.0f },
+	{ &controls::Contrast, CMD_CONTRAST, 0.0f, 2.0f, 1.0f, 50.0f, 0.0f },
+	{ &controls::Saturation, CMD_SATURATION, 0.0f, 2.0f, 1.0f, 50.0f, 0.0f },
+	{ &controls::Sharpness, CMD_SHARPNESS, 0.0f, 2.0f, 1.0f, 50.0f, 0.0f },
+	{ &controls::Gamma, CMD_CUSTOM_DYN_PARAM_0,
+	  1.0f, 4.0f, 2.2f, 100.0f, 0.0f, 10, 307 },
+	{ &controls::Hue, CMD_CUSTOM_DYN_PARAM_1,
+	  -180.0f, 180.0f, 0.0f, 1.0f, 180.0f, 10, 201 },
+	{ &controls::technexion::DenoiseStrength, CMD_CUSTOM_DYN_PARAM_2,
+	  0.0f, 100.0f, 50.0f, 1.0f, 0.0f, 10, 301 },
+	{ &controls::technexion::BacklightCompensation, CMD_CUSTOM_DYN_PARAM_3,
+	  0.0f, 100.0f, 0.0f, 1.0f, 0.0f, 1, 10 },
+};
+
+bool imageControlAvailable(unsigned int index, uint32_t dtpMask)
+{
+	return imageControls[index].dtpGroup == 0 || (dtpMask & (1U << index));
+}
+
+int32_t imageControlValue(const ImageControl &control, float value)
+{
+	float clamped = std::clamp(value, control.min, control.max);
+	return std::lround((clamped + control.offset) * control.scale);
+}
+
+void addImageControls(ControlInfoMap::Map &controlMap, uint32_t dtpMask)
+{
+	for (unsigned int i = 0; i < std::size(imageControls); ++i) {
+		if (!imageControlAvailable(i, dtpMask))
+			continue;
+		const auto &control = imageControls[i];
+		controlMap.emplace(control.id,
+				   ControlInfo(control.min, control.max, control.initial));
+	}
+}
+
+/* Non-image controls handled by the NeoNxp IPA. */
 const ControlInfoMap::Map nxpneoControls{
 	{ &controls::AeEnable, ControlInfo(false, true, true) },
-	{ &controls::Brightness, ControlInfo(-1.0f, 1.0f, 0.0f) },
-	{ &controls::Contrast, ControlInfo(0.0f, 2.0f, 1.0f) },
-	{ &controls::Saturation, ControlInfo(0.0f, 2.0f, 1.0f) },
-	{ &controls::Sharpness, ControlInfo(0.0f, 2.0f, 1.0f) },
 	{ &controls::AwbEnable, ControlInfo(false, true, true) },
 	/* No fixed default colour temperature while AWB is enabled. */
 	{ &controls::ColourTemperature, ControlInfo(kMinManualColourTemp, kMaxManualColourTemp) },
@@ -606,6 +655,35 @@ int IPANxpNeo::verifySensorToInit()
 		LOG(NxpNeoUguzziIPA, Info)
 			<< "Sensor " << sensorEntity_
 			<< " doesn't verify conditions to be initialized.";
+		return -EINVAL;
+	}
+	return 0;
+}
+
+int IPANxpNeo::loadDtpSource(const std::string &source)
+{
+	/* Relative files are raw; only TEVR NVMEM paths contain DTPZ. */
+	std::string resolved = source;
+	if (resolved == "tevr-nvmem") {
+		constexpr char entityPrefix[] = "tevr ";
+		if (sensorModel_ != "tevr" ||
+		    sensorEntity_.compare(0, sizeof(entityPrefix) - 1, entityPrefix)) {
+			LOG(NxpNeoUguzziIPA, Error)
+				<< "Cannot resolve TEVR NVMEM for " << sensorEntity_;
+			return -EINVAL;
+		}
+		resolved = "/sys/bus/nvmem/devices/tevr-dtp-" +
+			   sensorEntity_.substr(sizeof(entityPrefix) - 1) + "/nvmem";
+	}
+	if (resolved.empty() || (resolved.front() == '/' && !isTevrNvmemPath(resolved))) {
+		LOG(NxpNeoUguzziIPA, Error) << "Unsupported DTP path " << resolved;
+		return -EINVAL;
+	}
+	const bool compressed = resolved.front() == '/';
+	const std::string dtpPath = compressed ? resolved : dataDir_ + "/" + resolved;
+	if (dtp_.load(dtpPath, compressed ? DTP::Format::Compressed
+					  : DTP::Format::Raw) != 0) {
+		LOG(NxpNeoUguzziIPA, Error) << "Failed to load DTP " << dtpPath;
 		return -EINVAL;
 	}
 	return 0;
@@ -1210,6 +1288,48 @@ uint16_t readLe16(const uint8_t *p)
 	return v;
 }
 
+uint32_t findDtpImageControls(DTP &dtp)
+{
+	const auto *base = static_cast<const uint8_t *>(dtp.data());
+	if (!base || dtp.size() < 24 || std::memcmp(base, "_DTP", 4))
+		return 0;
+
+	const size_t size = readLe32(base + 8);
+	size_t offset = readLe32(base + 16);
+	if (size > dtp.size() || offset < 24 || offset > size)
+		return 0;
+
+	uint32_t mask = 0;
+	const uint32_t count = readLe32(base + 12);
+	for (uint32_t i = 0; i < count; ++i) {
+		if (size - offset < 60)
+			return 0;
+		const uint8_t *alg = base + offset;
+		const size_t length = readLe32(alg + 8);
+		const size_t params = readLe32(alg + 28);
+		const uint32_t numParams = readLe32(alg + 24);
+		if (std::memcmp(alg, "_ALG", 4) || length < 60 ||
+		    length > size - offset || params < 60 || params > length ||
+		    numParams > (length - params) / sizeof(uint32_t))
+			return 0;
+
+		const uint32_t group = readLe32(alg + 12);
+		const uint32_t subtype = readLe32(alg + 16);
+		for (unsigned int j = 0; j < std::size(imageControls); ++j) {
+			const auto &control = imageControls[j];
+			if (control.dtpGroup == 0 || group != control.dtpGroup ||
+			    subtype != control.dtpSubtype)
+				continue;
+			for (uint32_t p = 0; p < numParams; ++p) {
+				if (readLe32(alg + params + p * sizeof(uint32_t)) == control.command)
+					mask |= 1U << j;
+			}
+		}
+		offset += length;
+	}
+	return mask;
+}
+
 imx9x_isp_obwb_wb_gains_cfg_t normalizeWbGains(double r, double gr, double gb, double b)
 {
 	r = std::max(r, 1.0);
@@ -1590,12 +1710,16 @@ int IPANxpNeo::resetIspControls(unsigned int channel)
 	flickerMode_ = controls::FlickerOff;
 	flickerPeriod_ = 0;
 
-	/* TT guide section 4.3: neutral = 50, full scale = 0..100. */
-	for (auto command : { CMD_BRIGHTNESS, CMD_CONTRAST,
-			      CMD_SATURATION, CMD_SHARPNESS })
-		configureControl(channel, command, 50);
-
-	/* Missing image-adjustment tuning must not prevent streaming. */
+	for (unsigned int i = 0; i < std::size(imageControls); ++i) {
+		if (!imageControlAvailable(i, dtpImageControlMask_))
+			continue;
+		const auto &control = imageControls[i];
+		/* Legacy image controls are best-effort with older tuning. */
+		if (!configureControl(channel, control.command,
+				      imageControlValue(control, control.initial)) &&
+		    control.dtpGroup != 0)
+			return -EINVAL;
+	}
 	return 0;
 }
 
@@ -1606,31 +1730,21 @@ void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &reques
 	 * - technexion::AutoTargetBrightness -> CMD_MANUAL_Y_LEVEL
 	 * - HdrMode, LensShadingCorrectionEnable: see the same note
 	 */
-	struct ImageControl {
-		const Control<float> *id;
-		uguzzi_cfg_cmd_t command;
-		float offset;
-	};
-	static const ImageControl imageControls[] = {
-		{ &controls::Brightness, CMD_BRIGHTNESS, 1.0f },
-		{ &controls::Contrast, CMD_CONTRAST, 0.0f },
-		{ &controls::Saturation, CMD_SATURATION, 0.0f },
-		{ &controls::Sharpness, CMD_SHARPNESS, 0.0f },
-	};
-	for (const auto &control : imageControls) {
+	for (unsigned int i = 0; i < std::size(imageControls); ++i) {
+		if (!imageControlAvailable(i, dtpImageControlMask_))
+			continue;
+		const auto &control = imageControls[i];
 		auto value = request.get(*control.id);
 		if (!value)
 			continue;
 		if (!std::isfinite(*value)) {
-			LOG(NxpNeoUguzziIPA, Warning)
-				<< "Invalid " << control.id->name();
+			if (control.dtpGroup == 0)
+				LOG(NxpNeoUguzziIPA, Warning)
+					<< "Invalid " << control.id->name();
 			continue;
 		}
-		const ControlInfo &info = nxpneoControls.at(control.id);
-		float clamped = std::clamp(*value, info.min().get<float>(),
-					 info.max().get<float>());
-		int32_t percent = std::lround((clamped + control.offset) * 50.0f);
-		configureControl(channel, control.command, percent);
+		configureControl(channel, control.command,
+				 imageControlValue(control, *value));
 	}
 
 	/* Resolve AwbEnable first, regardless of order within the ControlList. */
@@ -1961,8 +2075,27 @@ int IPANxpNeo::init(const IPASettings &settings, const InitParams &params,
 		return -ENODEV;
 	}
 
-	/* Expose supported controls before configure, including to GStreamer. */
+	/*
+	 * Expose supported controls before configure, including to GStreamer
+	 * and `cam --list-controls`. Probe TEVR's DTP axes upfront using the
+	 * active sensor resolution and bit depth from InitParams (falling back
+	 * to tevr-nvmem) so DTP-backed image controls are advertised
+	 * immediately across all TEVR sensors without hardcoding resolution.
+	 */
+	uint32_t initDtpMask = 0;
+	if (sensorModel_ == "tevr") {
+		const TuningInfo *initTuning =
+			config_.tuningInfo(sensorModel_, sensorEntity_,
+					   params.sensorInfo.outputSize,
+					   params.sensorInfo.bitsPerPixel,
+					   IPAPipelineMode::Standard);
+		const std::string dtpSource =
+			initTuning ? initTuning->dtpFile : "tevr-nvmem";
+		if (loadDtpSource(dtpSource) == 0)
+			initDtpMask = findDtpImageControls(dtp_);
+	}
 	ControlInfoMap::Map ctrlMap = nxpneoControls;
+	addImageControls(ctrlMap, initDtpMask);
 	ControlInfoMap::Map manualInfo = manualControls(params.sensorControls);
 	if (sensorModel_ == "tevr" && manualInfo.empty()) {
 		LOG(NxpNeoUguzziIPA, Error) << "TEVR helper has no valid gain model/range";
@@ -2118,30 +2251,9 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 		return -EINVAL;
 	}
 
-	/* Relative files are raw; only TEVR NVMEM paths contain DTPZ. */
-	std::string source = tuningInfo_->dtpFile;
-	if (source == "tevr-nvmem") {
-		constexpr char entityPrefix[] = "tevr ";
-		if (sensorModel_ != "tevr" ||
-		    sensorEntity_.compare(0, sizeof(entityPrefix) - 1, entityPrefix)) {
-			LOG(NxpNeoUguzziIPA, Error)
-				<< "Cannot resolve TEVR NVMEM for " << sensorEntity_;
-			return -EINVAL;
-		}
-		source = "/sys/bus/nvmem/devices/tevr-dtp-" +
-			 sensorEntity_.substr(sizeof(entityPrefix) - 1) + "/nvmem";
-	}
-	if (source.empty() || (source.front() == '/' && !isTevrNvmemPath(source))) {
-		LOG(NxpNeoUguzziIPA, Error) << "Unsupported DTP path " << source;
-		return -EINVAL;
-	}
-	const bool compressed = source.front() == '/';
-	const std::string dtpPath = compressed ? source : dataDir_ + "/" + source;
-	if (dtp_.load(dtpPath, compressed ? DTP::Format::Compressed
-				       : DTP::Format::Raw) != 0) {
-		LOG(NxpNeoUguzziIPA, Error) << "Failed to load DTP " << dtpPath;
-		return -EINVAL;
-	}
+	ret = loadDtpSource(tuningInfo_->dtpFile);
+	if (ret)
+		return ret;
 
 	/* Initialize uGuzzi with output size including embedded lines */
 	Size outputSize = sensorInfo->outputSize;
@@ -2223,9 +2335,12 @@ int IPANxpNeo::configure(const IPAConfigInfo &ipaConfig,
 
 	ControlInfoMap::Map ctrlMap;
 	manualControlInfo_.clear();
+	dtpImageControlMask_ = 0;
 
 	if (ipaConfig.mode == IPAPipelineMode::Standard) {
 		ctrlMap = nxpneoControls;
+		dtpImageControlMask_ = sensorModel_ == "tevr" ? findDtpImageControls(dtp_) : 0;
+		addImageControls(ctrlMap, dtpImageControlMask_);
 		manualControlInfo_ = manualControls(sensorControls_);
 		if (sensorModel_ == "tevr" && manualControlInfo_.empty())
 			return -EINVAL;
