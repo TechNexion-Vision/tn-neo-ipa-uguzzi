@@ -97,8 +97,10 @@ static bool isTevrNvmemPath(const std::string &path)
  * This boolean is a shared variable between IPA instances when
  * they are running in non isolated mode, where they live
  * in multiple threads from the same process.
- * In that case, the boolean is used to indicate that an IPA
- * instance has already been initialized.
+ * In that case, the boolean is used to indicate that a live IPA
+ * instance has already been initialized. The instance that set it
+ * clears it when it is destroyed, so that a later instance in the
+ * same process can initialize.
  * It is useful in that context to let a single IPA to initialize because:
  * - only one uGuzzi instance can run in multithread environment
  * - the live control singleton is used by the uguzzi output data
@@ -254,6 +256,12 @@ private:
 	 * IPA init can be skipped in the context of non-isolated mode.
 	 */
 	bool enabled_{ false };
+
+	/*
+	 * This flag indicates if this instance set gblIpaInitialized and has
+	 * to clear it when it is destroyed.
+	 */
+	bool ownsGlobalInit_{ false };
 	DTP dtp_;
 	uint32_t dtpImageControlMask_ = 0;
 
@@ -510,6 +518,12 @@ IPANxpNeo::~IPANxpNeo()
 #endif
 	deinitUguzzi();
 	enabled_ = false;
+
+	/* Let the next IPA instance in this process initialize. */
+	if (ownsGlobalInit_) {
+		ownsGlobalInit_ = false;
+		gblIpaInitialized.clear();
+	}
 }
 
 int IPANxpNeo::initializeUguzzi(Size outputSize)
@@ -627,9 +641,8 @@ void IPANxpNeo::setSessionConfiguration(const IPAConfigInfo &ipaConfig)
  * \brief Verify conditions to initialize IPA/sensor
  *
  * The conditions to be fulfilled so that the IPA instance can be started are:
- * - Non-isolated mode: no other IPA instance was previously initialized
- *   in the same process and sensor filtering not defined in the configuration
- *   file.
+ * - Non-isolated mode: no other live IPA instance is initialized in the same
+ *   process and sensor filtering not defined in the configuration file.
  * - Sensor filtering: if defined in the configuration file, the actual sensor
  *   entity name should match the definition.
  *
@@ -650,8 +663,12 @@ int IPANxpNeo::verifySensorToInit()
 			<< config_.sensorFilter().value();
 	}
 
-	if (nonIsolated && !sensorFilter && gblIpaInitialized.test_and_set())
-		initialize = false;
+	if (nonIsolated && !sensorFilter) {
+		if (gblIpaInitialized.test_and_set())
+			initialize = false;
+		else
+			ownsGlobalInit_ = true;
+	}
 
 	if (sensorFilter && config_.sensorFilter().value() != sensorEntity_)
 		initialize = false;
