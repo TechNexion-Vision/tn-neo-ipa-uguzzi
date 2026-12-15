@@ -323,6 +323,7 @@ private:
 	std::vector<ManualWbRegion> manualWbRegions_;
 	int32_t flickerMode_{ controls::FlickerOff };
 	int32_t flickerPeriod_{ 0 };
+	bool ccmEnabled_{ true };
 	bool lscEnabled_{ true };
 	float lscStrength_{ 100.0f };
 	std::map<uint32_t, ControlList> pendingControls_;
@@ -482,6 +483,7 @@ const ControlInfoMap::Map nxpneoControls{
 	  ControlInfo(Span<const ControlValue>(kFlickerModes), kFlickerModes[0]) },
 	{ &controls::AeFlickerPeriod,
 	  ControlInfo(Span<const ControlValue>(kFlickerPeriods), kFlickerPeriods[0]) },
+	{ &controls::technexion::ColorCorrectionEnable, ControlInfo(false, true, true) },
 	{ &controls::LensShadingCorrectionEnable, ControlInfo(false, true, true) },
 	{ &controls::technexion::LensShadingCorrectionStrength,
 	  ControlInfo(kMinLscStrength, kMaxLscStrength, kDefaultLscStrength) },
@@ -1129,6 +1131,16 @@ void IPANxpNeo::overrideParams(imx9x_isp_cfg_prms_t *cfgParams,
 	}
 
 	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard) {
+		if (!ccmEnabled_ &&
+		    (cfgParams->update[RGB2YUV_CFG] || cfgParams->update[CCM_CFG])) {
+			auto rgb2yuv = params->block<BlockParamsType::Rgb2Yuv>();
+			for (unsigned int r = 0; r < 3; ++r) {
+				for (unsigned int c = 0; c < 3; ++c)
+					rgb2yuv->mat_rxcy[r][c] =
+						cfgParams->rgb2yuv.csc_matrix[r][c];
+			}
+		}
+
 		if (!lscEnabled_ || lscStrength_ <= 0.0f) {
 			if (cfgParams->update[VIGNETTING_CTRL_CFG])
 				params->block<BlockParamsType::VigCtrl>().setEnabled(false);
@@ -1789,6 +1801,7 @@ int IPANxpNeo::resetIspControls(unsigned int channel)
 	manualColourTemperature_ = 0;
 	flickerMode_ = controls::FlickerOff;
 	flickerPeriod_ = 0;
+	ccmEnabled_ = true;
 	lscEnabled_ = true;
 	lscStrength_ = kDefaultLscStrength;
 
@@ -1832,6 +1845,9 @@ void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &reques
 					<< "Invalid ColorProfile: " << *profile;
 		}
 	}
+
+	if (auto ccmEnable = request.get(controls::technexion::ColorCorrectionEnable))
+		ccmEnabled_ = *ccmEnable;
 
 	if (auto lscEnable = request.get(controls::LensShadingCorrectionEnable))
 		lscEnabled_ = *lscEnable;
