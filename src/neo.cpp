@@ -323,6 +323,8 @@ private:
 	std::vector<ManualWbRegion> manualWbRegions_;
 	int32_t flickerMode_{ controls::FlickerOff };
 	int32_t flickerPeriod_{ 0 };
+	bool lscEnabled_{ true };
+	float lscStrength_{ 100.0f };
 	std::map<uint32_t, ControlList> pendingControls_;
 	bool manualSupported_{ false };
 	int32_t manualExposureUs_{ 1 };
@@ -421,8 +423,20 @@ constexpr ImageControl imageControls[] = {
 	  0.0f, 100.0f, 0.0f, 1.0f, 0.0f, 1, 10 },
 };
 
+const std::array<ControlValue, 5> kColorProfiles = {
+	ControlValue(static_cast<int32_t>(controls::technexion::ColorProfileStandard)),
+	ControlValue(static_cast<int32_t>(controls::technexion::ColorProfileVivid)),
+	ControlValue(static_cast<int32_t>(controls::technexion::ColorProfileNatural)),
+	ControlValue(static_cast<int32_t>(controls::technexion::ColorProfileWarm)),
+	ControlValue(static_cast<int32_t>(controls::technexion::ColorProfileCool)),
+};
+
 constexpr uint32_t kDtpAutoTargetBrightnessBit = 1U << std::size(imageControls);
+constexpr uint32_t kDtpColorProfileBit = 1U << (std::size(imageControls) + 1);
 constexpr int32_t kMaxAutoTargetBrightness = 255;
+constexpr float kMinLscStrength = 0.0f;
+constexpr float kMaxLscStrength = 150.0f;
+constexpr float kDefaultLscStrength = 100.0f;
 
 bool imageControlAvailable(unsigned int index, uint32_t dtpMask)
 {
@@ -444,11 +458,18 @@ void addImageControls(ControlInfoMap::Map &controlMap, uint32_t dtpMask)
 		controlMap.emplace(control.id,
 				   ControlInfo(control.min, control.max, control.initial));
 	}
+
 	if (dtpMask & kDtpAutoTargetBrightnessBit) {
 		controlMap.emplace(&controls::technexion::AutoTargetBrightness,
 				   ControlInfo(int32_t{ 0 }, kMaxAutoTargetBrightness,
 					       int32_t{ 0 }));
  	}
+
+	if (dtpMask & kDtpColorProfileBit) {
+		controlMap.emplace(&controls::technexion::ColorProfile,
+				   ControlInfo(Span<const ControlValue>(kColorProfiles),
+					       kColorProfiles[0]));
+	}
 }
 
 /* Non-image controls handled by the NeoNxp IPA. */
@@ -461,6 +482,9 @@ const ControlInfoMap::Map nxpneoControls{
 	  ControlInfo(Span<const ControlValue>(kFlickerModes), kFlickerModes[0]) },
 	{ &controls::AeFlickerPeriod,
 	  ControlInfo(Span<const ControlValue>(kFlickerPeriods), kFlickerPeriods[0]) },
+	{ &controls::LensShadingCorrectionEnable, ControlInfo(false, true, true) },
+	{ &controls::technexion::LensShadingCorrectionStrength,
+	  ControlInfo(kMinLscStrength, kMaxLscStrength, kDefaultLscStrength) },
 };
 
 /*
@@ -471,7 +495,6 @@ const ControlInfoMap::Map nxpneoControls{
  *
  * Core controls that libcamerasrc now exposes but this IPA does not list:
  * - controls::HdrMode: needs a TEVR HDR sensor mode and profile.
- * - controls::LensShadingCorrectionEnable: no uGuzzi command identified.
  * A special-effect control has no name yet; it would map to CMD_EFFECT.
  */
 
@@ -1104,6 +1127,27 @@ void IPANxpNeo::overrideParams(imx9x_isp_cfg_prms_t *cfgParams,
 		config->img_conf_inalign0 = inAlign;
 		config->img_conf_inalign1 = inAlign;
 	}
+
+	if (context_.configuration.pipelineMode == IPAPipelineMode::Standard) {
+		if (!lscEnabled_ || lscStrength_ <= 0.0f) {
+			if (cfgParams->update[VIGNETTING_CTRL_CFG])
+				params->block<BlockParamsType::VigCtrl>().setEnabled(false);
+		} else if (lscStrength_ != kDefaultLscStrength &&
+			   cfgParams->update[VIGNETTING_LUT_CFG]) {
+			auto vigTable = params->block<BlockParamsType::VigTable>();
+			const float scale = lscStrength_ / kDefaultLscStrength;
+			/* Vignetting LUT entries are u3.7 fixed point (128 = 1.0, max 1023). */
+			for (uint32_t i = 0; i < VIGNETTING_TABLE_SIZE; ++i) {
+				const uint16_t raw = vigTable->vignetting_table[i];
+				if (raw == 0)
+					continue;
+				const long scaled = std::lround(
+					128.0f + scale * (static_cast<float>(raw) - 128.0f));
+				vigTable->vignetting_table[i] =
+					static_cast<uint16_t>(std::clamp(scaled, 1L, 1023L));
+			}
+		}
+	}
 }
 
 void IPANxpNeo::prepareUguzziAecHistograms(
@@ -1290,6 +1334,7 @@ namespace {
 constexpr uint32_t kDtpParamColorTemp = 204;
 constexpr uint32_t kDtpGroupIsp = 10;
 constexpr uint32_t kDtpSubObwbWbGainsHdr = 114;
+constexpr uint32_t kDtpSubCcm = 202;
 constexpr uint32_t kDtpGroup3a = 1;
 constexpr uint32_t kDtpSubAwbMms2 = 100;
 constexpr uint32_t kAwbMms2AlgoVersion = 6;
@@ -1342,6 +1387,9 @@ uint32_t findDtpImageControls(DTP &dtp)
 			if (group == kDtpGroup3a && subtype == 0 &&
 			    param == CMD_CUSTOM_STAT_PARAM_0)
 				mask |= kDtpAutoTargetBrightnessBit;
+			if (group == kDtpGroupIsp && subtype == kDtpSubCcm &&
+			    param == CMD_CUSTOM_DYN_PARAM_4)
+				mask |= kDtpColorProfileBit;
 			for (unsigned int j = 0; j < std::size(imageControls); ++j) {
 				if (imageControls[j].dtpGroup == group &&
 				    imageControls[j].dtpSubtype == subtype &&
@@ -1741,6 +1789,8 @@ int IPANxpNeo::resetIspControls(unsigned int channel)
 	manualColourTemperature_ = 0;
 	flickerMode_ = controls::FlickerOff;
 	flickerPeriod_ = 0;
+	lscEnabled_ = true;
+	lscStrength_ = kDefaultLscStrength;
 
 	for (unsigned int i = 0; i < std::size(imageControls); ++i) {
 		if (!imageControlAvailable(i, dtpImageControlMask_))
@@ -1757,6 +1807,11 @@ int IPANxpNeo::resetIspControls(unsigned int channel)
 	    !applyAutoTargetBrightness(channel, 0))
 		return -EINVAL;
 
+	if ((dtpImageControlMask_ & kDtpColorProfileBit) &&
+	    !configureControl(channel, CMD_CUSTOM_DYN_PARAM_4,
+			      controls::technexion::ColorProfileStandard))
+		return -EINVAL;
+
 	return 0;
 }
 
@@ -1765,6 +1820,28 @@ void IPANxpNeo::applyIspControls(unsigned int channel, const ControlList &reques
 	if (dtpImageControlMask_ & kDtpAutoTargetBrightnessBit) {
 		if (auto target = request.get(controls::technexion::AutoTargetBrightness))
 			applyAutoTargetBrightness(channel, *target);
+	}
+
+	if (dtpImageControlMask_ & kDtpColorProfileBit) {
+		if (auto profile = request.get(controls::technexion::ColorProfile)) {
+			if (*profile >= controls::technexion::ColorProfileStandard &&
+			    *profile <= controls::technexion::ColorProfileCool)
+				configureControl(channel, CMD_CUSTOM_DYN_PARAM_4, *profile);
+			else
+				LOG(NxpNeoUguzziIPA, Warning)
+					<< "Invalid ColorProfile: " << *profile;
+		}
+	}
+
+	if (auto lscEnable = request.get(controls::LensShadingCorrectionEnable))
+		lscEnabled_ = *lscEnable;
+
+	if (auto lscStrength = request.get(controls::technexion::LensShadingCorrectionStrength)) {
+		if (std::isfinite(*lscStrength))
+			lscStrength_ = std::clamp(*lscStrength, kMinLscStrength, kMaxLscStrength);
+		else
+			LOG(NxpNeoUguzziIPA, Warning)
+				<< "Invalid LensShadingCorrectionStrength";
 	}
 
 	for (unsigned int i = 0; i < std::size(imageControls); ++i) {
