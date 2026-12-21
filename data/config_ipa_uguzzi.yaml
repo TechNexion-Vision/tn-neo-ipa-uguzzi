@@ -132,4 +132,82 @@ sensors:
         dtp-file: tevr-nvmem
         tuning-id: [ 2010 ]
         tuning-mode: 0
+      - resolution: [3840, 2160]
+        bit-depth: 10
+        mode: hdr
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [1920, 1080]
+        bit-depth: 10
+        mode: hdr
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [1280, 720]
+        bit-depth: 10
+        mode: hdr
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [640, 480]
+        bit-depth: 10
+        mode: hdr
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [3840, 2160]
+        bit-depth: 8
+        mode: standard
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [2592, 1944]
+        bit-depth: 8
+        mode: standard
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [1920, 1080]
+        bit-depth: 8
+        mode: standard
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [1280, 720]
+        bit-depth: 8
+        mode: standard
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [640, 480]
+        bit-depth: 8
+        mode: standard
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [3840, 2160]
+        bit-depth: 8
+        mode: hdr
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [1920, 1080]
+        bit-depth: 8
+        mode: hdr
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [1280, 720]
+        bit-depth: 8
+        mode: hdr
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
+      - resolution: [640, 480]
+        bit-depth: 8
+        mode: hdr
+        dtp-file: tevr-nvmem
+        tuning-id: [ 2010 ]
+        tuning-mode: 0
 ...
